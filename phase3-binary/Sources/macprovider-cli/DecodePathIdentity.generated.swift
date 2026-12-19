@@ -7,6 +7,6 @@
 enum DecodePathIdentity {
     static let domain = "macprovider.decode-path-digest.v1"
     /// Kept as one literal so the signed binary carries a findable marker.
-    static let embeddedMarker = "macprovider.decode-path-digest.v1:0816a89d8a87add812848a53d5f3c6691149ebca8f5827698a062a82e3756b70"
+    static let embeddedMarker = "macprovider.decode-path-digest.v1:536e28e3d9fb42e9f5ca6b905ccd38558295f50dcd3c76766909da8f0c6f6179"
     static var digest: String { String(embeddedMarker.dropFirst(domain.count + 1)) }
 }

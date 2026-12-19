@@ -142,6 +142,22 @@ public enum GrammarTemplates {
             // header name, the JSON opener, `{"name":…,"args":…}`.
             return .sequence([.literal("<|message_model|>" + name + "<|content_invoke_tool_json|>{\"name\":" + quoted(name) + ",\"args\":"),
                               arguments, .literal("}<|end_message|>")])
+        case .muse:
+            // Muse-Glimmer's ATEM function-calls block: strings raw, other
+            // values JSON (the template renders booleans/null/containers that
+            // way and scalars as their JSON spelling).
+            var parts: [ByteGrammar] = [.literal("<atem:function_calls>\n<atem:invoke name=\"" + name + "\">\n")]
+            if case .object(let object) = parameters, case .object(let properties)? = object["properties"] {
+                for key in properties.keys.sorted() {
+                    let property = properties[key]!
+                    let rawString = declaredStringAcceptsNull(property) != nil
+                    parts += [.literal("<atem:parameter name=\"" + key + "\">"),
+                              rawString ? rawStringGrammar(property, multiline: true) : schema(property),
+                              .literal("</atem:parameter>\n")]
+                }
+            }
+            parts.append(.literal("</atem:invoke>\n</atem:function_calls>"))
+            return .sequence(parts)
         case .gemma4:
             return .sequence([.literal("<|tool_call>call:" + name), schema(parameters, depth: 0, gemma: true), .literal("<tool_call|>")])
         case .lfm2:
@@ -217,6 +233,10 @@ public enum GrammarTemplates {
             // Inkling 2 (#2467): the JSON is the body of one content frame,
             // as the template writes an assistant reply.
             return .sequence([.literal("<|message_model|><|content_text|>"), body, .literal("<|end_message|>")])
+        case .muse?:
+            // Muse starts from a generation prompt ending `<|start|>assistant`;
+            // a user-facing answer continues ` to=user<|message|>…<|eot|>`.
+            return .sequence([.literal(" to=user<|message|>"), body, .literal("<|eot|>")])
         default:
             return body
         }

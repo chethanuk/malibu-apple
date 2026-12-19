@@ -190,7 +190,8 @@ final class InklingReasoningRestoreTests: XCTestCase {
 
     func testOnlyInklingRestores() {
         XCTAssertTrue(ModelRuntime.restoresHistoryReasoning(grammar: .inkling2))
-        for grammar: ToolCallGrammar? in [.glm, .lfm2, .dsml, .qwen, .llama3, .minimax, nil] {
+        XCTAssertTrue(ModelRuntime.restoresHistoryReasoning(grammar: .muse))
+        for grammar: ToolCallGrammar? in [.glm, .lfm2, .dsml, .qwen, .llama3, .minimax, .gemma4, nil] {
             XCTAssertFalse(ModelRuntime.restoresHistoryReasoning(grammar: grammar), "\(String(describing: grammar))")
         }
     }

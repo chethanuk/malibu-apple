@@ -120,6 +120,25 @@ final class ConversationKVQuantizationTests: XCTestCase {
             "a rotating layer is not an exact-offset layer")
     }
 
+    func testMuseLedgerChecksRotatingOffsets() {
+        let selfLayer = RotatingKVCache(maxSize: 2048)
+        let fullLayer = RotatingKVCache(maxSize: 8192)
+        selfLayer.offset = 10
+        fullLayer.offset = 10
+        XCTAssertTrue(ModelRuntime.reconcileConversationCacheLedger(
+            [selfLayer, fullLayer, offsetCache(10)], ledgerTokenCount: 10, unreturnedTokenCount: 0,
+            checkRotatingOffsets: true))
+        fullLayer.offset = 9
+        XCTAssertFalse(ModelRuntime.reconcileConversationCacheLedger(
+            [selfLayer, fullLayer, offsetCache(10)], ledgerTokenCount: 10, unreturnedTokenCount: 0,
+            checkRotatingOffsets: true),
+            "a Muse sliding/full layer short of the ledger refuses commit")
+        XCTAssertFalse(ModelRuntime.reconcileConversationCacheLedger(
+            [selfLayer, fullLayer], ledgerTokenCount: 10, unreturnedTokenCount: 1,
+            checkRotatingOffsets: true),
+            "a Muse layer that lost the fed stop token refuses commit")
+    }
+
     /// The eligibility probe is the serve cache: the same parameters and
     /// forceSimpleKV the committed cache is built with.
     func testProviderOwnedKVBitsProbesTheServeCacheShape() {

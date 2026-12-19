@@ -130,6 +130,16 @@ public struct ChatCompletionRequest: Sendable {
         // thinking off (`ModelRuntime.templateAdditionalContext`).
         if case .text = responseFormat {} else { return "low" }
         if let reasoningEffort {
+            if ToolCallGrammar.isMuseGlimmer(modelID.lowercased()) {
+                // Muse's template accepts only low/medium/high/xhigh and raises
+                // on anything else; max maps to its highest level and the
+                // off-like levels map to its lowest.
+                switch reasoningEffort {
+                case "max": return "xhigh"
+                case "none", "minimal": return "low"
+                default: return reasoningEffort
+                }
+            }
             if Self.usesQwen38Template(modelID: modelID),
                reasoningEffort == "high" || reasoningEffort == "max" {
                 return "xhigh"

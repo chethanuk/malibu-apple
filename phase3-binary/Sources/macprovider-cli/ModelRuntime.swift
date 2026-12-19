@@ -2206,20 +2206,27 @@ actor ModelRuntime: ModelRuntimeServing {
     /// other disagreement (a layer short of the ledger is the mlx-swift-lm #312
     /// stale cache) refuses the commit.
     nonisolated static func reconcileConversationCacheLedger(
-        _ cache: [KVCache], ledgerTokenCount: Int, unreturnedTokenCount: Int
+        _ cache: [KVCache], ledgerTokenCount: Int, unreturnedTokenCount: Int,
+        checkRotatingOffsets: Bool = false
     ) -> Bool {
         // Every KVCacheSimple (including subclasses such as ChunkedKVCache, whose
         // offset is still absolute) and QuantizedKVCache advances one position per
-        // fed token. RotatingKVCache subclasses neither and is not checked.
+        // fed token. RotatingKVCache subclasses neither and is not checked unless
+        // the row's family (Muse-Glimmer) requires exact rotating offsets too.
         let attention = cache.filter { $0 is KVCacheSimple || $0 is QuantizedKVCache }
+        let rotating: [RotatingKVCache] = checkRotatingOffsets ? cache.compactMap { $0 as? RotatingKVCache } : []
         guard unreturnedTokenCount >= 0,
-              attention.allSatisfy({ $0.offset == ledgerTokenCount + unreturnedTokenCount }) else {
-            let offsets = Set(attention.map(\.offset)).sorted()
+              attention.allSatisfy({ $0.offset == ledgerTokenCount + unreturnedTokenCount }),
+              rotating.allSatisfy({ $0.offset == ledgerTokenCount + unreturnedTokenCount }) else {
+            let offsets = (Set(attention.map(\.offset))).union(rotating.map(\.offset)).sorted()
             FileHandle.standardError.write(Data(
                 "event=conv_cache action=commit_rejected reason=cache_offset_ledger_mismatch tokens=\(ledgerTokenCount) unreturned=\(unreturnedTokenCount) offsets=\(offsets)\n".utf8))
             return false
         }
         for layer in attention where unreturnedTokenCount > 0 {
+            guard layer.trim(unreturnedTokenCount) == unreturnedTokenCount else { return false }
+        }
+        for layer in rotating where unreturnedTokenCount > 0 {
             guard layer.trim(unreturnedTokenCount) == unreturnedTokenCount else { return false }
         }
         return true
@@ -13312,7 +13319,8 @@ maxTokens: Self.labSerialEffectiveMaxTokens(
                             }
                             guard Self.reconcileConversationCacheLedger(
                                 kvCache, ledgerTokenCount: fullTokens.count,
-                                unreturnedTokenCount: decodeUnreturnedTokenCount
+                                unreturnedTokenCount: decodeUnreturnedTokenCount,
+                                checkRotatingOffsets: context.model is MuseGlimmer
                             ) else {
                                 await conversationCache.abort(lease, reason: "ledger_mismatch")
                                 return completion
@@ -14614,7 +14622,8 @@ maxTokens: Self.labSerialEffectiveMaxTokens(
                             }
                             guard Self.reconcileConversationCacheLedger(
                                 kvCache, ledgerTokenCount: fullTokens.count,
-                                unreturnedTokenCount: decodeUnreturnedTokenCount
+                                unreturnedTokenCount: decodeUnreturnedTokenCount,
+                                checkRotatingOffsets: context.model is MuseGlimmer
                             ) else {
                                 await conversationCache.abort(lease, reason: "ledger_mismatch")
                                 return validated
@@ -15419,10 +15428,11 @@ maxTokens: maxTokens,
             let after = try NativeVisionProfile.load(
                 modelID: NativeVisionProfile.modelID, directory: directory, artifactSHA256: before?.artifactSHA256)
             guard before == after else { throw NativeVisionProfile.identityError() }
-        } else if usesPrismVLMContainer(
+        } else if usesVLMContainer(
             configJSONData: try Data(contentsOf: directory.appendingPathComponent("config.json"))
         ) {
             // Prism keeps the vendor vision tower and packed Hadamard projections.
+            // Muse-Glimmer is a VLM architecture even on its text serving path.
             // Selecting its loader does not advertise a qualified vision profile.
             container = try await VLMModelFactory.shared.loadContainer(from: directory, using: tokenizerLoader)
             // Deferred vision weights belong to the factory's private snapshot.
@@ -15441,13 +15451,24 @@ maxTokens: maxTokens,
         return config["model_type"] as? String == "prism_hadamard_qwen35"
     }
 
+    /// Model types that only the VLM factory registers. Muse-Glimmer uses the
+    /// VLM loader for its text path because its architecture is a VLM.
+    nonisolated static func usesVLMContainer(configJSONData: Data) -> Bool {
+        if usesPrismVLMContainer(configJSONData: configJSONData) { return true }
+        guard let config = try? JSONSerialization.jsonObject(with: configJSONData) as? [String: Any] else {
+            return false
+        }
+        return config["model_type"] as? String == "muse_glimmer"
+    }
+
     /// Whether `loadLocalContainer` can build a model of `modelType` when an
     /// autotune probe loads the catalog row `modelID` by path: the VLM
     /// registry for the native-vision profile's row (the probe child gets the
-    /// row's verified catalog binding, #2494) and for the Prism type, the LLM
+    /// row's verified catalog binding, #2494), Prism and Muse-Glimmer, the LLM
     /// registry otherwise (#2485).
     nonisolated static func probeLoadsModelType(_ modelType: String, modelID: String? = nil) async -> Bool {
-        if modelType == "prism_hadamard_qwen35" || NativeVisionProfile.supports(modelID: modelID) {
+        if modelType == "prism_hadamard_qwen35" || modelType == "muse_glimmer"
+            || NativeVisionProfile.supports(modelID: modelID) {
             return await VLMTypeRegistry.shared.contains(modelType)
         }
         return await LLMTypeRegistry.shared.contains(modelType)
@@ -17374,6 +17395,12 @@ maxTokens: maxTokens,
             // EOS and every other control token are stripped as usual.
             let frameMarkers = Set(ReasoningOutput.Inkling.tags)
             return StopTokenFilter(tokens: filter.tokens.filter { !frameMarkers.contains($0) })
+        case .muse?:
+            // Muse-Glimmer: the channel markers are special tokens. The
+            // reasoning split reads and removes them; EOS tokens still end
+            // generation outside this filter.
+            let frameMarkers = Set(ReasoningOutput.Muse.tags)
+            return StopTokenFilter(tokens: filter.tokens.filter { !frameMarkers.contains($0) })
         default:
             return filter
         }
@@ -17749,6 +17776,11 @@ maxTokens: maxTokens,
         }
         if model is DeepseekV4Model {
             return .referencePlanBoundary(step: DeepseekV4Model.prefillStepSize)
+        }
+        if model is MuseGlimmer {
+            // Rotating sliding layers make ordinary conversation reuse reject
+            // the entry; a prompt snapshot reuses the prefix by extension.
+            return .referencePlanBoundary(step: max(1, prefillStepSize))
         }
         if model is GLM5NextModel || model is GLM5NextTextModel {
             // Only ids that round-trip, so an unknown-token fallback never matches.
@@ -18327,6 +18359,7 @@ maxTokens: maxTokens,
             // call frames, outside every thinking frame.
             let miniMax = splitsMiniMaxReasoning(request)
             let inkling = splitsInklingReasoning(request)
+            let muse = splitsMuseReasoning(request)
             var reasoning: ReasoningOutput.Split?
             var answer = filteredText
             if request.outputTraits.reasoningOpen {
@@ -18339,6 +18372,10 @@ maxTokens: maxTokens,
             } else if inkling {
                 let split = ReasoningOutput.Inkling.split(filteredText)
                 if ReasoningOutput.Inkling.reasoned(filteredText) { reasoning = split }
+                answer = split.answer
+            } else if muse {
+                let split = ReasoningOutput.Muse.split(filteredText)
+                if ReasoningOutput.Muse.reasoned(filteredText) { reasoning = split }
                 answer = split.answer
             }
             if try stripsStrayThinkTags(request) {
@@ -18365,6 +18402,8 @@ maxTokens: maxTokens,
                             ? ReasoningOutput.MiniMax.reasoningTokenCount(tokenIDs: generatedTokenIDs, decode: decode)
                             : inkling
                             ? ReasoningOutput.Inkling.reasoningTokenCount(tokenIDs: generatedTokenIDs, decode: decode)
+                            : muse
+                            ? ReasoningOutput.Muse.reasoningTokenCount(tokenIDs: generatedTokenIDs, decode: decode)
                             : ReasoningOutput.reasoningTokenCount(tokenIDs: generatedTokenIDs, decode: decode)
                     )
                 )
@@ -18386,6 +18425,8 @@ maxTokens: maxTokens,
                         ? ReasoningOutput.MiniMax.reasoningTokenCount(tokenIDs: generatedTokenIDs, decode: decode)
                         : inkling
                         ? ReasoningOutput.Inkling.reasoningTokenCount(tokenIDs: generatedTokenIDs, decode: decode)
+                        : muse
+                        ? ReasoningOutput.Muse.reasoningTokenCount(tokenIDs: generatedTokenIDs, decode: decode)
                         : ReasoningOutput.reasoningTokenCount(tokenIDs: generatedTokenIDs, decode: decode)
                 )
             }
@@ -18690,6 +18731,9 @@ maxTokens: maxTokens,
         case .afterInklingThink:
             // Only the answer, outside every thinking frame, holds calls.
             text = ReasoningOutput.Inkling.splitStreamingPrefix(text).answer
+        case .afterMuseThink:
+            // Only the answer, outside every `to=self` segment, holds calls.
+            text = ReasoningOutput.Muse.splitStreamingPrefix(text).answer
         case .whole:
             break
         }
@@ -18739,6 +18783,12 @@ maxTokens: maxTokens,
             if toolGrammar(for: request) == .inkling2,
                let frame = text.range(of: ReasoningOutput.Inkling.messageModel) {
                 return (ReasoningOutput.Inkling.strippingMarkers(String(text[..<frame.lowerBound])), [])
+            }
+            // Muse-Glimmer: without declared tools a tool-channel body is an
+            // undeclared call; keep only prose before its ATEM block.
+            if toolGrammar(for: request) == .muse,
+               let frame = text.range(of: "<atem:function_calls>") {
+                return (String(text[..<frame.lowerBound]), [])
             }
             return (text, [])
         }
@@ -18805,12 +18855,17 @@ maxTokens: maxTokens,
         !request.outputTraits.reasoningOpen && toolGrammar(for: request) == .inkling2
     }
 
+    static func splitsMuseReasoning(_ request: ChatCompletionRequest) -> Bool {
+        !request.outputTraits.reasoningOpen && toolGrammar(for: request) == .muse
+    }
+
     /// The text request stops run over (`ReasoningOutput.StopScope`). Rows
     /// other than `.whole` carry no request stop-token sequences: a stop in
     /// the reasoning must not end them, so the text filters end them.
     static func reasoningStopScope(_ request: ChatCompletionRequest) -> ReasoningOutput.StopScope {
         if request.outputTraits.reasoningOpen { return .afterThink }
         if splitsInklingReasoning(request) { return .afterInklingThink }
+        if splitsMuseReasoning(request) { return .afterMuseThink }
         return splitsMiniMaxReasoning(request) ? .afterMiniMaxThink : .whole
     }
 
@@ -19021,7 +19076,7 @@ maxTokens: maxTokens,
         }
         // Each native template owns its reasoning-history scope. Preserve
         // assistant reasoning only for the exact families that render it.
-        let historyReasoning = (grammar == .glm || grammar == .lfm2 || grammar == .inkling2
+        let historyReasoning = (grammar == .glm || grammar == .lfm2 || grammar == .inkling2 || grammar == .muse
             || (grammar == .qwen && ChatCompletionRequest.usesQwen38Template(
                 modelID: toolSelectionModelID ?? request.model))) && messages.contains {
             $0.role == .assistant && $0.reasoningContent?.isEmpty == false
@@ -19057,7 +19112,7 @@ maxTokens: maxTokens,
     /// restores reasoning for. Every other family renders history reasoning
     /// as the client sent it (SPEC-018-R008).
     static func restoresHistoryReasoning(grammar: ToolCallGrammar?) -> Bool {
-        grammar == .inkling2
+        grammar == .inkling2 || grammar == .muse
     }
 
     /// SPEC-018-R011: the request's messages with the reasoning this provider
@@ -19902,6 +19957,7 @@ struct SerialStreamingTextEmitter {
     /// Inkling 2 rows (#2467): thinking frames stream as `reasoning_content`
     /// (`ReasoningOutput.Inkling`).
     private var splitsInklingReasoning: Bool { stopScope == .afterInklingThink }
+    private var splitsMuseReasoning: Bool { stopScope == .afterMuseThink }
     private let stripsStrayThinkTags: Bool
     private(set) var emittedReasoning = ""
     private var toolStreamer: NativeToolCallStreamEmitter
@@ -19920,12 +19976,13 @@ struct SerialStreamingTextEmitter {
     private var reasoningSplit = IncrementalReasoningSplit()
     private var miniMaxReasoningSplit = IncrementalMiniMaxReasoningSplit()
     private var inklingReasoningSplit = IncrementalInklingReasoningSplit()
+    private var museReasoningSplit = IncrementalMuseReasoningSplit()
     private var strayTagRemoval = IncrementalStrayTagRemoval()
     private var toolText: IncrementalToolText
     private var usesReferenceText = false
 
     var incrementalRestartCount: Int {
-        reasoningSplit.restartCount + miniMaxReasoningSplit.restartCount + inklingReasoningSplit.restartCount
+        reasoningSplit.restartCount + miniMaxReasoningSplit.restartCount + inklingReasoningSplit.restartCount + museReasoningSplit.restartCount
             + strayTagRemoval.restartCount + toolText.restartCount
     }
 
@@ -19992,6 +20049,10 @@ struct SerialStreamingTextEmitter {
                 split = usesReferenceText
                     ? ReasoningOutput.Inkling.splitStreamingPrefix(candidate.text)
                     : inklingReasoningSplit.splitStreamingPrefix(candidate.text)
+            } else if splitsMuseReasoning {
+                split = usesReferenceText
+                    ? ReasoningOutput.Muse.splitStreamingPrefix(candidate.text)
+                    : museReasoningSplit.splitStreamingPrefix(candidate.text)
             } else if splitsMiniMaxReasoning {
                 split = usesReferenceText
                     ? ReasoningOutput.MiniMax.splitStreamingPrefix(candidate.text)
@@ -20024,6 +20085,12 @@ struct SerialStreamingTextEmitter {
         // final parse drops the call, so its markup never streams.
         if splitsInklingReasoning, !streamToolsIncrementally,
            let frame = candidate.text.range(of: ReasoningOutput.Inkling.messageModel) {
+            candidate.text = String(candidate.text[..<frame.lowerBound])
+        }
+        // Muse-Glimmer: without declared tools the answer ends at an ATEM call
+        // block; the final parse drops the call, so its markup never streams.
+        if splitsMuseReasoning, !streamToolsIncrementally,
+           let frame = candidate.text.range(of: "<atem:function_calls>") {
             candidate.text = String(candidate.text[..<frame.lowerBound])
         }
         if stripsStrayThinkTags {
@@ -20109,6 +20176,7 @@ struct SerialStreamingTextEmitter {
         var finalText = finalText
         if reasoningOpen || stopScope.splitsBlocks {
             let split = splitsInklingReasoning ? ReasoningOutput.Inkling.split(finalText)
+                : splitsMuseReasoning ? ReasoningOutput.Muse.split(finalText)
                 : splitsMiniMaxReasoning ? ReasoningOutput.MiniMax.split(finalText) : ReasoningOutput.split(finalText)
             let rest = ModelRuntime.streamDelta(from: emittedReasoning, to: parsed.reasoningContent ?? split.reasoning)
             if !rest.isEmpty {
@@ -20337,6 +20405,12 @@ struct NativeToolCallStreamEmitter {
             startDelimiter = ReasoningOutput.Inkling.messageModel
             endDelimiter = ReasoningOutput.Inkling.endMessage
             argumentKey = "args"
+        case .muse?:
+            // After the reasoning split, the ATEM block is the tool channel's
+            // body; its block opener starts the call.
+            startDelimiter = "<atem:function_calls>"
+            endDelimiter = "</atem:function_calls>"
+            argumentKey = "arguments"
         default:
             startDelimiter = ToolCallParser.toolCallOpen
             endDelimiter = "</tool_call>"

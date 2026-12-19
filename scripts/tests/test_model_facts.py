@@ -29,12 +29,13 @@ class ModelFactsTest(unittest.TestCase):
 
     def test_binding_drift_is_a_warning_not_a_failure(self):
         facts = copy.deepcopy(self.facts)
+        baseline = len(model_facts.binding_warnings(facts, self.candidates))
         key = sorted(facts["rows"])[0]
         facts["rows"][key]["model_revision"] = "0" * 40
         del facts["rows"][sorted(facts["rows"])[1]]
         model_facts.validate(facts)
         warnings = model_facts.binding_warnings(facts, self.candidates)
-        self.assertEqual(len(warnings), 2)
+        self.assertEqual(len(warnings), baseline + 2)
 
     def test_schema_rejections(self):
         key = sorted(self.facts["rows"])[0]

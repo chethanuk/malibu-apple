@@ -305,6 +305,250 @@ enum ReasoningOutput {
         }
     }
 
+    /// Muse-Glimmer output frames. The model writes recipient-routed channels:
+    /// an implicit first header (` to=self<|message|>…`) or an explicit
+    /// `<|start|>assistant to=user<|message|>…` frame, terminated at the
+    /// segment boundary by `<|eom|>` or `<|eot|>`. Bodies of `to=self`
+    /// segments are reasoning; every other recipient (including tool bodies
+    /// carrying an ATEM block) is answer content for the parser. The channel
+    /// markup never reaches content. Request stops run after the first
+    /// `<|eom|>` when the reply opens on `to=self`, over the whole output
+    /// otherwise (`StopScope.afterMuseThink`).
+    enum Muse {
+        static let start = "<|start|>"
+        static let message = "<|message|>"
+        static let eot = "<|eot|>"
+        static let eom = "<|eom|>"
+        static let tags = [start, message, eot, eom]
+        static let maxTagUTF8 = tags.map(\.utf8.count).max()!
+
+        enum Lead: Equatable {
+            case undecided
+            case thinking
+            case answer
+        }
+
+        /// A segment with its body and raw UTF-8 offsets in the input text.
+        struct Segment {
+            let recipient: String
+            let body: String
+            let startUTF8: Int
+            let endUTF8: Int
+            let endedByTerminator: Bool
+        }
+
+        private struct Header {
+            let headerStart: String.Index
+            let bodyStart: String.Index
+            let recipient: String
+        }
+
+        private static func parseRecipient(_ header: Substring) -> String? {
+            guard header.hasPrefix("assistant") else { return nil }
+            var rest = header.dropFirst("assistant".count)
+            if rest.isEmpty { return "user" }
+            guard rest.first?.isWhitespace == true else { return nil }
+            rest = rest.drop(while: { $0.isWhitespace })
+            if rest.isEmpty { return "user" }
+            guard rest.hasPrefix("to=") else { return nil }
+            let recipient = String(rest.dropFirst(3))
+            guard !recipient.isEmpty, !recipient.contains(where: \.isWhitespace) else { return nil }
+            return recipient
+        }
+
+        private static func explicitHeaders(in text: String) -> [Header] {
+            var result: [Header] = []
+            var cursor = text.startIndex
+            while let startRange = text.range(of: start, range: cursor..<text.endIndex) {
+                let afterStart = startRange.upperBound
+                let nextStart = text.range(of: start, range: afterStart..<text.endIndex)?.lowerBound
+                if let msg = text.range(of: message, range: afterStart..<(nextStart ?? text.endIndex)),
+                   let recipient = parseRecipient(text[afterStart..<msg.lowerBound]) {
+                    result.append(Header(headerStart: startRange.lowerBound, bodyStart: msg.upperBound, recipient: recipient))
+                    cursor = msg.upperBound
+                    continue
+                }
+                guard let nextStart else { break }
+                cursor = nextStart
+            }
+            return result
+        }
+
+        private static func implicitHeader(in text: String) -> (bodyStart: String.Index, recipient: String)? {
+            let limit = text.range(of: start)?.lowerBound ?? text.endIndex
+            guard let msg = text.range(of: message, range: text.startIndex..<limit) else { return nil }
+            var rest = Substring(text[..<msg.lowerBound])
+            rest = rest.drop(while: { $0.isWhitespace })
+            if rest.isEmpty { return (msg.upperBound, "user") }
+            guard rest.hasPrefix("to=") else { return nil }
+            let recipient = String(rest.dropFirst(3))
+            guard !recipient.isEmpty, !recipient.contains(where: \.isWhitespace) else { return nil }
+            return (msg.upperBound, recipient)
+        }
+
+        private static func couldBeImplicitHeader(_ text: String) -> Bool {
+            var rest = Substring(text)
+            rest = rest.drop(while: { $0.isWhitespace })
+            if rest.isEmpty { return true }
+            if message.hasPrefix(rest) { return true }
+            guard rest.hasPrefix("to=") else { return false }
+            let after = rest.dropFirst(3)
+            let recipientEnd = after.firstIndex(where: { $0.isWhitespace || $0 == "<" }) ?? after.endIndex
+            if recipientEnd == after.startIndex { return true }
+            let tail = after[recipientEnd...].drop(while: { $0.isWhitespace })
+            return tail.isEmpty || message.hasPrefix(tail)
+        }
+
+        private static func withoutPartialSentinels(_ text: Substring) -> Substring {
+            var maxHold = 0
+            for sentinel in tags {
+                for length in stride(from: min(text.utf8.count, sentinel.utf8.count - 1), through: 1, by: -1) {
+                    let tail = String(text.suffix(length))
+                    if tail.utf8.count == length, sentinel.hasPrefix(tail) {
+                        maxHold = max(maxHold, length)
+                        break
+                    }
+                }
+            }
+            return maxHold == 0 ? text : text.dropLast(maxHold)
+        }
+
+        private static func segments(_ text: String, hold: Bool) -> (segments: [Segment], closed: Bool) {
+            var text = text
+            if hold, let pending = text.range(of: start, options: .backwards),
+               text.range(of: message, range: pending.lowerBound..<text.endIndex) == nil {
+                text = String(text[..<pending.lowerBound])
+            }
+            let headers = explicitHeaders(in: text)
+            let implicit = implicitHeader(in: text)
+            if hold, headers.isEmpty, implicit == nil, couldBeImplicitHeader(text) {
+                return ([], true)
+            }
+            var result: [Segment] = []
+            func add(recipient: String, body: Substring, ended: Bool) {
+                let start = text.utf8.distance(from: text.startIndex, to: body.startIndex)
+                let end = text.utf8.distance(from: text.startIndex, to: body.endIndex)
+                result.append(Segment(recipient: recipient, body: String(body), startUTF8: start, endUTF8: end,
+                                      endedByTerminator: ended))
+            }
+            func clean(_ body: Substring, isLast: Bool) -> (Substring, Bool) {
+                var body = body
+                var ended = false
+                while true {
+                    if body.hasSuffix(eom) { body = body.dropLast(eom.count); ended = true; continue }
+                    if body.hasSuffix(eot) { body = body.dropLast(eot.count); ended = true; continue }
+                    break
+                }
+                if hold && isLast { body = withoutPartialSentinels(body) }
+                return (body, ended)
+            }
+            let firstHeaderStart = headers.first?.headerStart ?? text.endIndex
+            if let implicit {
+                let bodyRange = text[implicit.bodyStart..<firstHeaderStart]
+                let isLast = headers.isEmpty
+                let (body, ended) = clean(bodyRange, isLast: isLast)
+                add(recipient: implicit.recipient, body: body, ended: ended)
+            } else if let first = headers.first, first.headerStart > text.startIndex {
+                let body = text[..<first.headerStart]
+                add(recipient: "user", body: body, ended: false)
+            }
+            for (index, header) in headers.enumerated() {
+                let end = index + 1 < headers.count ? headers[index + 1].headerStart : text.endIndex
+                let isLast = index + 1 == headers.count
+                let (body, ended) = clean(text[header.bodyStart..<end], isLast: isLast)
+                add(recipient: header.recipient, body: body, ended: ended)
+            }
+            if headers.isEmpty, implicit == nil {
+                let (body, ended) = clean(text[...], isLast: true)
+                add(recipient: "user", body: body, ended: ended)
+            }
+            var closed = true
+            if let last = result.last, last.recipient == "self", !last.endedByTerminator {
+                closed = false
+            }
+            return (result, closed)
+        }
+
+        private static func visible(_ text: String, hold: Bool) -> Split {
+            let parsed = segments(text, hold: hold)
+            var reasoning = ""
+            var answer = ""
+            for segment in parsed.segments {
+                if segment.recipient == "self" {
+                    reasoning += segment.body
+                } else {
+                    answer += segment.body
+                }
+            }
+            return Split(reasoning: reasoning, answer: answer, closed: parsed.closed)
+        }
+
+        static func split(_ text: String) -> Split {
+            visible(text, hold: false)
+        }
+
+        static func splitStreamingPrefix(_ text: String) -> Split {
+            visible(text, hold: true)
+        }
+
+        static func reasoned(_ text: String) -> Bool {
+            segments(text, hold: false).segments.contains { $0.recipient == "self" }
+        }
+
+        static func lead(_ text: String) -> Lead {
+            if let implicit = implicitHeader(in: text) {
+                return implicit.recipient == "self" ? .thinking : .answer
+            }
+            let headers = explicitHeaders(in: text)
+            if let first = headers.first {
+                let prefix = text[..<first.headerStart].trimmingCharacters(in: .whitespacesAndNewlines)
+                if !prefix.isEmpty { return .answer }
+                return first.recipient == "self" ? .thinking : .answer
+            }
+            if text.range(of: start) != nil || couldBeImplicitHeader(text) {
+                return .undecided
+            }
+            return .answer
+        }
+
+        /// The model's own channel tokens are kept through the stop-token
+        /// filter for this split; the splitter removes them from visible text.
+        static func strippingMarkers(_ text: String) -> String {
+            var text = text
+            for tag in tags { text = text.replacingOccurrences(of: tag, with: "") }
+            return text
+        }
+
+        /// Tokens overlapping any `to=self` body, computed from decoded
+        /// UTF-8 offsets; a token shared by two bodies counts once.
+        static func reasoningTokenCount(tokenIDs: [Int], decode: ([Int]) -> String) -> Int {
+            guard !tokenIDs.isEmpty else { return 0 }
+            let text = decode(tokenIDs)
+            let bodies = segments(text, hold: false).segments.filter {
+                $0.recipient == "self" && $0.endUTF8 > $0.startUTF8
+            }
+            guard !bodies.isEmpty else { return 0 }
+            func tokens(past bytes: Int) -> Int {
+                var low = 1
+                var high = tokenIDs.count
+                while low < high {
+                    let mid = (low + high) / 2
+                    if decode(Array(tokenIDs.prefix(mid))).utf8.count > bytes { high = mid } else { low = mid + 1 }
+                }
+                return low
+            }
+            var count = 0
+            var counted = 0
+            for body in bodies {
+                let before = max(counted, tokens(past: body.startUTF8) - 1)
+                let end = tokens(past: max(body.startUTF8, body.endUTF8 - 1))
+                count += max(0, end - before)
+                counted = max(counted, end)
+            }
+            return count
+        }
+    }
+
     /// Inkling 2 output frames (#2467). Every message the model writes is a
     /// frame of special tokens: `<|message_model|>` and an optional header
     /// name, one content opener, the body, `<|end_message|>`; the reply ends
@@ -554,6 +798,10 @@ enum ReasoningOutput {
         /// (`Inkling.lead`), then the whole output. An undecided lead is
         /// still reasoning.
         case afterInklingThink
+        /// Muse-Glimmer: the text after the first `<|eom|>` unless the reply
+        /// opens on a non-self recipient (`Muse.lead`), then the whole output.
+        /// An undecided lead is still reasoning.
+        case afterMuseThink
 
         init(_ reasoningOpen: Bool) { self = reasoningOpen ? .afterThink : .whole }
 
@@ -564,6 +812,7 @@ enum ReasoningOutput {
             case .whole, .afterThink: return nil
             case .afterMiniMaxThink: return MiniMax.lead(text) == .answer
             case .afterInklingThink: return Inkling.lead(text) == .answer
+            case .afterMuseThink: return Muse.lead(text) == .answer
             }
         }
 
@@ -573,6 +822,7 @@ enum ReasoningOutput {
             case .whole, .afterThink: return nil
             case .afterMiniMaxThink: return MiniMax.closeTag
             case .afterInklingThink: return Inkling.endMessage
+            case .afterMuseThink: return Muse.eom
             }
         }
 
@@ -588,6 +838,7 @@ enum ReasoningOutput {
             case .afterThink: return ReasoningOutput.closeTag
             case .afterMiniMaxThink: return MiniMax.lead(text) == .answer ? nil : MiniMax.closeTag
             case .afterInklingThink: return Inkling.lead(text) == .answer ? nil : Inkling.endMessage
+            case .afterMuseThink: return Muse.lead(text) == .answer ? nil : Muse.eom
             }
         }
     }

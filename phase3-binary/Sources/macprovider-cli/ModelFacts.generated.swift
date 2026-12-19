@@ -33,6 +33,16 @@ extension ModelFacts {
       "model_id": "aug11/DeepSeek-V4-Flash-0731-MXFP4-MLX-abliterated",
       "model_revision": "93580c7832b77d6ed29dece0dfb026ea91ecd3a4"
     },
+    "duckets/muse-glimmer-1.5-30b-mlx-4bit": {
+      "capabilities": [
+        "reasoning",
+        "tools"
+      ],
+      "context_length": 1048576,
+      "context_length_source": "text_config.max_position_embeddings",
+      "model_id": "Duckets/Muse-Glimmer-1.5-30B-MLX-4bit",
+      "model_revision": "abc57252e3b888a9ee9cf89c2658cc9d66e3e551"
+    },
     "google-gemma-4-26b-a4b-it": {
       "capabilities": [
         "tools"
