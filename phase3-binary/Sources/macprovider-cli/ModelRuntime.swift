@@ -2206,15 +2206,23 @@ actor ModelRuntime: ModelRuntimeServing {
     /// other disagreement (a layer short of the ledger is the mlx-swift-lm #312
     /// stale cache) refuses the commit.
     nonisolated static func reconcileConversationCacheLedger(
-        _ cache: [KVCache], ledgerTokenCount: Int, unreturnedTokenCount: Int
+        _ cache: [KVCache], ledgerTokenCount: Int, unreturnedTokenCount: Int,
+        checkRotatingOffsets: Bool = false
     ) -> Bool {
         // Every KVCacheSimple (including subclasses such as ChunkedKVCache, whose
         // offset is still absolute) and QuantizedKVCache advances one position per
-        // fed token. RotatingKVCache subclasses neither and is not checked.
+        // fed token. RotatingKVCache subclasses neither and are not checked unless
+        // the row's family (Muse-Glimmer) requires exact rotating offsets too.
+        // After a rotating layer wraps its architectural window, trimming a fed
+        // token is not an exact rewind (the oldest row is already overwritten),
+        // so refuse the commit unless the layer has enough rewind capacity.
         let attention = cache.filter { $0 is KVCacheSimple || $0 is QuantizedKVCache }
+        let rotating: [RotatingKVCache] = checkRotatingOffsets ? cache.compactMap { $0 as? RotatingKVCache } : []
         guard unreturnedTokenCount >= 0,
-              attention.allSatisfy({ $0.offset == ledgerTokenCount + unreturnedTokenCount }) else {
-            let offsets = Set(attention.map(\.offset)).sorted()
+              attention.allSatisfy({ $0.offset == ledgerTokenCount + unreturnedTokenCount }),
+              rotating.allSatisfy({ $0.offset == ledgerTokenCount + unreturnedTokenCount }),
+              rotating.allSatisfy({ unreturnedTokenCount == 0 || $0.maxTrimCount >= unreturnedTokenCount }) else {
+            let offsets = (Set(attention.map(\.offset))).union(rotating.map(\.offset)).sorted()
             FileHandle.standardError.write(Data(
                 "event=conv_cache action=commit_rejected reason=cache_offset_ledger_mismatch tokens=\(ledgerTokenCount) unreturned=\(unreturnedTokenCount) offsets=\(offsets)\n".utf8))
             return false
@@ -2222,7 +2230,25 @@ actor ModelRuntime: ModelRuntimeServing {
         for layer in attention where unreturnedTokenCount > 0 {
             guard layer.trim(unreturnedTokenCount) == unreturnedTokenCount else { return false }
         }
+        for layer in rotating where unreturnedTokenCount > 0 {
+            guard layer.trim(unreturnedTokenCount) == unreturnedTokenCount else { return false }
+        }
         return true
+    }
+
+    /// A serial prompt snapshot publishes deep-copied layers taken at
+    /// `promptSnapshot.tokenCount`; decode never fed them a token, so every
+    /// checked layer must hold exactly that length and nothing is trimmed.
+    /// Muse also checks its rotating sliding layers, so a copy taken at another
+    /// length (a restore that started the snapshot prefill ahead of the ledger,
+    /// for one) refuses the commit instead of publishing a cache whose reuse
+    /// would skip or repeat positions.
+    nonisolated static func promptSnapshotCacheMatchesLedger(
+        _ cache: [KVCache], tokenCount: Int, checkRotatingOffsets: Bool
+    ) -> Bool {
+        reconcileConversationCacheLedger(
+            cache, ledgerTokenCount: tokenCount, unreturnedTokenCount: 0,
+            checkRotatingOffsets: checkRotatingOffsets)
     }
 
     static func effectivePrefillStepSize(configured: Int, containsImage: Bool) -> Int {
@@ -13284,6 +13310,13 @@ maxTokens: Self.labSerialEffectiveMaxTokens(
                             let fullTokens = promptTokenIds + resultTokenIDs.map(Int32.init)
                             if promptSnapshot.applies {
                                 if let layers = promptSnapshot.layers {
+                                    guard Self.promptSnapshotCacheMatchesLedger(
+                                        layers, tokenCount: promptSnapshot.tokenCount,
+                                        checkRotatingOffsets: context.model is MuseGlimmer
+                                    ) else {
+                                        await conversationCache.abort(lease, reason: "ledger_mismatch")
+                                        return completion
+                                    }
                                     await conversationCache.commit(
                                         lease,
                                         cache: ConversationCacheLayers(layers, promptSnapshot: true),
@@ -13312,7 +13345,8 @@ maxTokens: Self.labSerialEffectiveMaxTokens(
                             }
                             guard Self.reconcileConversationCacheLedger(
                                 kvCache, ledgerTokenCount: fullTokens.count,
-                                unreturnedTokenCount: decodeUnreturnedTokenCount
+                                unreturnedTokenCount: decodeUnreturnedTokenCount,
+                                checkRotatingOffsets: context.model is MuseGlimmer
                             ) else {
                                 await conversationCache.abort(lease, reason: "ledger_mismatch")
                                 return completion
@@ -14586,6 +14620,13 @@ maxTokens: Self.labSerialEffectiveMaxTokens(
                             let fullTokens = promptTokenIds + resultTokenIDs.map(Int32.init)
                             if promptSnapshot.applies {
                                 if let layers = promptSnapshot.layers {
+                                    guard Self.promptSnapshotCacheMatchesLedger(
+                                        layers, tokenCount: promptSnapshot.tokenCount,
+                                        checkRotatingOffsets: context.model is MuseGlimmer
+                                    ) else {
+                                        await conversationCache.abort(lease, reason: "ledger_mismatch")
+                                        return validated
+                                    }
                                     await conversationCache.commit(
                                         lease,
                                         cache: ConversationCacheLayers(layers, promptSnapshot: true),
@@ -14614,7 +14655,8 @@ maxTokens: Self.labSerialEffectiveMaxTokens(
                             }
                             guard Self.reconcileConversationCacheLedger(
                                 kvCache, ledgerTokenCount: fullTokens.count,
-                                unreturnedTokenCount: decodeUnreturnedTokenCount
+                                unreturnedTokenCount: decodeUnreturnedTokenCount,
+                                checkRotatingOffsets: context.model is MuseGlimmer
                             ) else {
                                 await conversationCache.abort(lease, reason: "ledger_mismatch")
                                 return validated
@@ -17811,6 +17853,13 @@ maxTokens: maxTokens,
         prefillStepSize: Int = 512,
         modelID: String? = nil
     ) -> ConversationPromptSnapshotPolicy? {
+        if model is MuseGlimmer {
+            // Serial-only: rotating sliding layers make ordinary conversation
+            // reuse reject the entry; a prompt snapshot reuses the prefix by
+            // extension. Continuous batching keeps its own policy and does not
+            // publish Muse snapshots.
+            return .referencePlanBoundary(step: max(1, prefillStepSize))
+        }
         if let step = glm5NextSerialSnapshotStepSize(model: model, prefillStepSize: prefillStepSize) {
             return .referencePlanBoundary(step: step)
         }

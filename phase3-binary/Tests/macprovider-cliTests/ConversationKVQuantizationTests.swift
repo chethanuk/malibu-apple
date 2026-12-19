@@ -120,6 +120,78 @@ final class ConversationKVQuantizationTests: XCTestCase {
             "a rotating layer is not an exact-offset layer")
     }
 
+    func testMuseLedgerChecksRotatingOffsets() {
+        let selfLayer = RotatingKVCache(maxSize: 2048)
+        let fullLayer = RotatingKVCache(maxSize: 8192)
+        let token = MLXArray([Float(0)], [1, 1, 1, 1])
+        for _ in 0 ..< 10 {
+            _ = selfLayer.update(keys: token, values: token)
+            _ = fullLayer.update(keys: token, values: token)
+        }
+        XCTAssertEqual([selfLayer.offset, fullLayer.offset], [10, 10])
+        XCTAssertEqual(selfLayer.maxTrimCount, 10, "an unwrapped layer rewinds its rows exactly")
+        XCTAssertTrue(ModelRuntime.reconcileConversationCacheLedger(
+            [selfLayer, fullLayer, offsetCache(10)], ledgerTokenCount: 10, unreturnedTokenCount: 0,
+            checkRotatingOffsets: true))
+        fullLayer.offset = 9
+        XCTAssertFalse(ModelRuntime.reconcileConversationCacheLedger(
+            [selfLayer, fullLayer, offsetCache(10)], ledgerTokenCount: 10, unreturnedTokenCount: 0,
+            checkRotatingOffsets: true),
+            "a Muse sliding/full layer short of the ledger refuses commit")
+        XCTAssertEqual(fullLayer.offset, 9, "a refused commit leaves the rotating cache untouched")
+        // Both rotating layers hold the ledger and can still rewind one position,
+        // so only the fed-but-dropped stop token is missing to refuse this commit.
+        fullLayer.offset = 10
+        XCTAssertGreaterThanOrEqual(selfLayer.maxTrimCount, 1)
+        XCTAssertGreaterThanOrEqual(fullLayer.maxTrimCount, 1)
+        XCTAssertFalse(ModelRuntime.reconcileConversationCacheLedger(
+            [selfLayer, fullLayer], ledgerTokenCount: 10, unreturnedTokenCount: 1,
+            checkRotatingOffsets: true),
+            "a Muse layer that lost the fed stop token refuses commit")
+    }
+
+    /// A Muse prompt-snapshot commit publishes deep copies taken at the
+    /// snapshot length; decode never fed them a token, so a sliding layer past
+    /// its window and a full layer must both hold exactly that length. The
+    /// snapshot commit refuses a copy at any other length instead of
+    /// publishing a cache whose reuse would skip or repeat positions.
+    func testMusePromptSnapshotLedgerChecksRotatingOffsets() {
+        let sliding = RotatingKVCache(maxSize: 4)
+        let token = MLXArray([Float(0)], [1, 1, 1, 1])
+        for _ in 0 ..< 10 { _ = sliding.update(keys: token, values: token) }
+        XCTAssertEqual(sliding.offset, 10, "a wrapped sliding layer keeps its absolute offset")
+        let full = offsetCache(10)
+        XCTAssertTrue(ModelRuntime.promptSnapshotCacheMatchesLedger(
+            [sliding, full], tokenCount: 10, checkRotatingOffsets: true),
+            "a matching Muse prompt snapshot commits")
+        XCTAssertEqual([sliding.offset, full.offset], [10, 10],
+                       "snapshot validation never trims a layer")
+        sliding.offset = 9
+        XCTAssertFalse(ModelRuntime.promptSnapshotCacheMatchesLedger(
+            [sliding, full], tokenCount: 10, checkRotatingOffsets: true),
+            "a Muse sliding layer off the snapshot ledger refuses the commit")
+        XCTAssertEqual(full.offset, 10, "a refused commit leaves the full layer untouched")
+        sliding.offset = 10
+        full.offset = 8
+        XCTAssertFalse(ModelRuntime.promptSnapshotCacheMatchesLedger(
+            [sliding, full], tokenCount: 10, checkRotatingOffsets: true),
+            "a full layer off the snapshot ledger refuses the commit")
+    }
+
+    func testMuseLedgerRefusesInexactRotatingRewindPastWindow() {
+        let rotating = RotatingKVCache(maxSize: 4)
+        let token = MLXArray([Float(0)], [1, 1, 1, 1])
+        for _ in 0 ..< 6 { _ = rotating.update(keys: token, values: token) }
+        XCTAssertEqual(rotating.offset, 6)
+        let simple = offsetCache(6)
+        XCTAssertFalse(ModelRuntime.reconcileConversationCacheLedger(
+            [simple, rotating], ledgerTokenCount: 5, unreturnedTokenCount: 1,
+            checkRotatingOffsets: true),
+            "a wrapped rotating layer cannot exactly rewind a fed stop token")
+        XCTAssertEqual(rotating.offset, 6, "a refused commit leaves the rotating cache untouched")
+        XCTAssertEqual(simple.offset, 6, "a refused commit leaves exact-offset layers untouched")
+    }
+
     /// The eligibility probe is the serve cache: the same parameters and
     /// forceSimpleKV the committed cache is built with.
     func testProviderOwnedKVBitsProbesTheServeCacheShape() {
