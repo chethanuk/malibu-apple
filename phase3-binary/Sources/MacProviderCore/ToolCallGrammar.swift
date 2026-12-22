@@ -39,6 +39,10 @@ public enum ToolCallGrammar: String, Sendable, Equatable, CaseIterable {
     /// Every frame marker is a special token. Parsed by
     /// `ToolCallParser.parseInklingCalls`.
     case inkling2
+    /// Muse-Glimmer (`Duckets/Muse-Glimmer-1.5-30B-MLX-4bit`): recipient-routed
+    /// channel headers with an ATEM function-calls block in each tool channel.
+    /// Parsed by `ToolCallParser.parseMuseCalls`.
+    case muse
 
     /// Catalog-family fallback. Families whose template has no tool support
     /// (Qwen2-VL) return nil, and so does any unknown family.
@@ -59,7 +63,13 @@ public enum ToolCallGrammar: String, Sendable, Equatable, CaseIterable {
         if id.contains("lfm2.5-24b-a2b") { return .lfm2 }
         if isMiniMaxM3(id) { return .minimax }
         if isInkling2(id) { return .inkling2 }
+        if isMuseGlimmer(id) { return .muse }
         return nil
+    }
+
+    /// Muse-Glimmer identities: the base family name under any quantizer.
+    public static func isMuseGlimmer(_ lowercasedID: String) -> Bool {
+        lowercasedID.contains("muse-glimmer") || lowercasedID.contains("muse_glimmer")
     }
 
     /// Inkling 2 (`inkling2_loop`, #2467): the base, the mlx-community build
@@ -112,6 +122,7 @@ public enum ToolCallGrammar: String, Sendable, Equatable, CaseIterable {
         case "gemma4": return .gemma4
         case "gpt_oss": return .harmony
         case "lfm2": return .lfm2
+        case "atem": return .muse
         default: return nil
         }
     }
@@ -129,6 +140,7 @@ public enum ToolCallGrammar: String, Sendable, Equatable, CaseIterable {
         // The Inkling 2 template writes `tool_calls` and `function.name`, so
         // the fork may guess a generic format; its frames decide (#2467).
         if isInkling2(id) { return .inkling2 }
+        if isMuseGlimmer(id) { return .muse }
         return fromTemplateFormat(templateFormat) ?? family(modelID: modelID)
     }
 }

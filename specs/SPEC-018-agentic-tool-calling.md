@@ -1,6 +1,6 @@
 # SPEC-018 — Agentic tool calling (provider-side response synthesis)
 
-**Version:** 0.3.31 (2026-12-09, Solstice GLM-5.3-Flash uncensored omits default fallback system header)
+**Version:** 0.3.32 (2026-12-22, `muse` grammar for Muse-Glimmer)
 **Depends on:** SPEC-001 v1.6, SPEC-002 v1.5.5, SPEC-006 v0.9, SPEC-008 (Pillar A model-hash trust layer — referenced by §10a), SPEC-011 v0.5 (warm-swap heartbeat `model_hash` — referenced by §10a), SPEC-015 v0.4 (receipts canonical output binding — see AC-17 and §N.5)
 **Status:** **LOCKED** at v0.2.10 by the streaming cleanup-rewrite byte-domain clarification. Previously LOCKED at v0.2.9 by the serial-turn `parallel_tool_calls` amendment (omitted/`false` stop after the first complete valid tool). Previously LOCKED at v0.2.8 by the #1594 OpenRouter-aligned AC-53 amendment (no independent messages[] count cap). Previously LOCKED at v0.2.7 by the Qwen3-Coder function-XML tool-call grammar amendment (documents the `<function=…><parameter=…>` XML body that Qwen3-Coder emits as a Qwen-row §3.1 body-grammar alternative, with OpenAI/MCP name charset; pending IMPL/conformance already landed on branch `fix/qwen3coder-toolcall-parse`); previously LOCKED at v0.2.6 by #784 C2b admission-timeout reconciliation — v0.2.4 spec PR #202 and IMPL PR #209 both landed (multi-turn acceptance, token-incremental streaming, `tool_call_id` validation, 1 MiB/2 MiB byte caps). v0.2.5 adds gpt-oss/OpenAI Harmony response parsing as a pending implementation/conformance gap. codex 4-lane r4 0/0/0; Claude blind-spot r2 0/0/0. SPEC-019 already depends on this as "LOCKED". The former "LOCK CANDIDATE pending PR" line was never flipped after merge. (Resolved gap, 2026-07-14, runbook item 15: AC-45's `X-MacProvider-Streaming-Mode` header — set by the coordinator on streaming `200` responses — was stripped by the public gateway's blanket `X-MacProvider-*` filter, making the "header absent" fail condition live on `api.malibu.tech`. Fixed by adding the header to the SPEC-006 v0.9.9 § 5.4 response-pass-through allowlist and un-stripping it at the gateway, validated against AC-45's closed enum. Chosen over scoping AC-45 to the coordinator surface because buyers hit the gateway, so scoping would have left AC-45's buyer-visible promise unmet. AC-45's normative text is unchanged; this is a documentation reconciliation, not a lock amendment. Residual: the coordinator currently emits the diagnostic only on the streaming success path — non-streaming AC-45 emission is a separate coordinator-side completeness item, out of scope for the gateway-strip fix.)
 
@@ -18,6 +18,14 @@ SPEC-018 is the **provider-side response synthesis contract** for OpenAI-wire to
 
 ## Change log
 
+- **v0.3.32 (2026-12-22):** §3.1 adds the `muse` grammar (Muse-Glimmer,
+  `Duckets/Muse-Glimmer-1.5-30B-MLX-4bit`, model type `muse_glimmer`): ATEM
+  function-call blocks on recipient channels. §3.1.1 (a turn whose every call
+  is dropped fails) and the quoted-opener rule (v0.3.27) cover it. §3.12 adds
+  its channel split, its `reasoning_effort` levels, and the history reasoning
+  and history restore rules of `inkling2`. A tool named `self` is refused:
+  that channel is the model's reasoning. Provider side only: no catalog row,
+  coordinator routing rule or capability declaration is added here.
 - **v0.3.31 (2026-12-09):** §3.14, Solstice GLM-5.3-Flash uncensored
   template (`1b927d9a…`): suppress the template's ~160-token fallback
   `inst_proteus` `<|system|>` header when `target_mode` is empty (omitted/empty
@@ -741,6 +749,7 @@ The provider does not receive structured tool calls from the underlying MLX mode
 | `lfm2` | template format `lfm2`; family fallback `lfm2.5-24b-a2b` | `<|tool_call_start|>[NAME(key=value, ...), ...]<|tool_call_end|>`; complete nonempty list, ASCII Python identifiers for function names and keyword names; quoted strings and bounded JSON values, plus Python `True`, `False`, `None`; no expressions, positional arguments, duplicate keys, incomplete delimiters or trailing non-whitespace after the envelope. Preserve leading prose. | keyword arguments converted to a strict JSON object without rounding numeric literals; depth32 and existing per-call/per-response byte limits apply. | `LFMToolCallParser` |
 | `minimax` | family `minimax-m3` / `minimax_m3` (v0.3.18), which wins over the template format the runtime infers (`json`); no template format maps to it | `]<]minimax[>[<tool_call>` holding one or more `]<]minimax[>[<invoke name="NAME">…]<]minimax[>[</invoke>`, each a list of `]<]minimax[>[<KEY>VALUE]<]minimax[>[</KEY>`; a mapping value is nested elements and a list value is `]<]minimax[>[<item>` elements; then `]<]minimax[>[</tool_call>`. Whitespace between elements is free. As for `glm` (v0.3.12, v0.3.13, without the repairs): invokes parse one at a time and a failing, undeclared or schema-failing one is dropped while the rest stand; a byte-cap overflow fails the whole output closed; a wrapper whose opener repeats before its close starts at the last opener; a final wrapper without its close keeps only complete invokes and fails closed when it holds a second opener; text outside wrappers is prose; namespaced markup never reaches `content`, streamed or not; v0.3.29: a turn with no prose whose every invoke was dropped fails (§3.1.1). Calls inside a §3.12 reasoning block are not calls. | element keys (top level: the `<parameter=…>` charset). Scalars are typed as `glm` values. A declared string (the `glm` rule, v0.3.28) is literal text, `null` included even when nullable, unlike `glm`: the template skips a None argument and never writes `null` for it. The forced-choice grammar writes every declared string raw. A mixed type list holding `string` keeps text, `null` included, and a nullable non-string type reads `null` as JSON null; nested elements become an array when declared `array` (or, undeclared, when every child is `item`), else an object; an empty value is `""`, `[]` or `{}` by declared type. Depth over 32 and duplicate keys fail the call. | `ToolCallParser.parseMiniMaxCalls` |
 | `inkling2` | family `inkling-2` / `inkling2` (v0.3.20), which wins over the template format the runtime infers; no template format maps to it | One or more call frames `<|message_model|>NAME<|content_invoke_tool_json|>` + a JSON object `{"name":NAME,"args":{…}}` + `<|end_message|>`, as the template writes a history call; an empty header takes the JSON name. Frames parse one at a time: a frame whose JSON fails, whose name differs from a nonempty header, whose `args` is not an object, or whose name is undeclared is dropped while the rest stand; a frame cut before its JSON closes is dropped, and its JSON is read only up to the next `<|end_message|><|message_model|>` (v0.3.24); a complete object that only omits the `,"` before `args` (`{"name":NAME"args":{…}}`, NAME equal to the nonempty header) is read as if it were there (v0.3.24); a byte-cap overflow fails the whole output closed. Text frames before the first call are prose; frame markers never reach `content`, streamed or not; v0.3.29: a turn with declared tools, no prose and every call frame dropped fails (§3.1.1); when every call frame is dropped, a text frame after them is prose too. Calls inside a §3.12 thinking frame are not calls. | `args` (JSON object; the template sorts top-level keys in history, and the provider renders nested values semantically equal to those sent: nested object keys come out sorted) | `ToolCallParser.parseInklingCalls` |
+| `muse` | family `muse-glimmer` / `muse_glimmer` (v0.3.32), which wins over the template format the runtime infers; template format `atem` | `<atem:function_calls>` holding one or more `<atem:invoke name="NAME">…</atem:invoke>`, each a list of `<atem:parameter name="KEY">VALUE</atem:parameter>`, then `</atem:function_calls>`; whitespace between elements is free. The opener begins a block only when `<atem:invoke name="` or `</atem:function_calls>` is the next non-whitespace text; otherwise it is prose. `</atem:parameter>` ends a value only when another parameter or `</atem:invoke>` is the next non-whitespace text; every other tag inside a value is data. Invokes parse one at a time: a malformed, undeclared or schema-failing one is dropped while the rest stand. After malformed markup the block runs to the next `</atem:function_calls>`, so later blocks still parse. A block that its frame (§3.12) does not close was cut and gives no call. A byte-cap overflow fails the whole output closed. Text outside blocks is prose, and block markup never reaches `content`, streamed or not; a request without declared tools removes complete blocks and keeps an unclosed or quoted one as text. An opener inside Markdown code, on a blockquote line or inside an open quotation is quoted text, not a call (`QuotedCallMarkup`). A turn with no prose whose every call was dropped fails (§3.1.1). Calls inside a §3.12 reasoning frame are not calls. | `<atem:parameter>` names: 1 to 256 bytes without control characters, `"` or `<`; a repeated name fails the call. A declared string (the `glm` rule, v0.3.28) is literal text. `null` is JSON null when the schema admits null and `"null"` when only an enum lists that string; a schema that admits both is ambiguous, so the value fails the call and forced tool choice refuses the schema. A value declared `object` or `array` must be strict JSON of that type; a boolean, integer or number that does not parse stays text; an undeclared value is JSON when it parses, else text. | `ToolCallParser.parseMuseCalls`, `MuseBlockReader` |
 | `harmony` | template format `gpt_oss`; family fallback `gpt-oss` | OpenAI Harmony response frames parsed from generated token IDs (§3.10). | JSON object body of a declared `commentary to=functions.<name>` call. | `HarmonyResponseParser.swift` |
 
 Note: production Qwen-coding SKUs (e.g. `mlx-community/Qwen2.5-Coder-32B-Instruct-4bit`, `mlx-community/Qwen3-32B-4bit`) match the Qwen family row via `qwen2.5` or `qwen3` substring. There is no separate "coding-tuned" row in §3.1 — coding-tuned variants advertise as Qwen2.5/Qwen3 derivatives and select the same family; body-grammar disambiguation is performed by the parser per the OR rule above.
@@ -749,7 +758,7 @@ LFM2 is additive and does not grant catalog admission or paid eligibility. Its o
 
 ### 3.1.1 A turn whose calls are all dropped (v0.3.29)
 
-This applies to the `glm`, `minimax` and `inkling2` grammars under auto
+This applies to the `glm`, `minimax`, `inkling2` and (v0.3.32) `muse` grammars under auto
 selection (`tool_choice` omitted, `null` or `"auto"`) with declared tools.
 `tool_choice: "none"` never raises it, and required and named selection
 keep §3.11. Their parsers drop a failing call and keep the rest. The turn
@@ -1461,6 +1470,28 @@ the generated text up to the first `</think>` is reasoning:
   needs this split, so the coordinator routes every Inkling 2 request,
   plain chat included, as it routes MiniMax M3 (SPEC-002 v1.6.43), with the
   same 503 and encrypted-reservation errors.
+- **v0.3.32:** the `muse` grammar's prompt ends with `<|start|>assistant`, so
+  the model begins with the rest of a header. The output is a sequence of
+  frames `<|start|>[assistant] to=NAME<|message|>BODY`, each ended by
+  `<|eom|>` or `<|eot|>`; only the reply's first frame leaves out
+  `<|start|>`; an explicit `<|start|>assistant<|message|>` header
+  addresses the user. The bodies of `to=self` frames are reasoning; every
+  other body, and unframed text, is the answer, where §3.1 reads calls. The
+  markers never reach either text: one that frames nothing is removed and the
+  text around it stays. A marker is the control token (§3.14), also inside an
+  ATEM block; one that an argument spells in ordinary tokens is data and stays.
+  Each frame is a message of its own: Markdown code and quotations (§3.1) end
+  with it, and an ATEM block it leaves open is cut. A header is held until its `<|message|>` arrives, and one the
+  output's end cut is dropped. Reasoning tokens are the tokens overlapping a
+  `to=self` body. A reply with no `to=self` frame carries no
+  `reasoning_content`. Stop strings run over the answer only, wherever its
+  frames are. The markers are kept through the stop-token filter for this
+  split. Under a guaranteed tool choice (§3.11) the constrained output is
+  ` to=NAME<|message|>`, one block and `<|eot|>`; under a JSON
+  `response_format` it is ` to=user<|message|>`, the JSON and `<|eot|>`. In
+  both, JSON literals write `<` as `\u003c`. A tool named `self` returns 400
+  `unsupported_tool_schema` unless `tool_choice` is `"none"`. A shard group
+  refuses the family.
 - **v0.3.30 (reasoning loop guard):** for the `glm` grammar, when the
   prompt leaves `<think>` open and the tokenizer has `</think>` as a control
   token, the provider watches the generated tokens up to the first
@@ -1504,7 +1535,9 @@ The v0.3.0 pass-through rule is **AMENDED v0.3.5 (Amendment 11)**: for the
 loaded GLM-5.3, gpt-oss and Qwen3.8 families, `none` and `minimal` MUST render
 as `low`, the lowest effort those templates support. GLM-5.3 accepts `low` and
 `high` (anything else renders `max`); gpt-oss supports `low`/`medium`/`high`;
-Qwen3.8 supports `low`/`medium`/`xhigh`. **v0.3.10:** for the exact loaded
+Qwen3.8 supports `low`/`medium`/`xhigh`. **v0.3.32:** for Muse-Glimmer
+`none` and `minimal` MUST render as `low` and `max` as `xhigh`; its template
+accepts `low`, `medium`, `high` and `xhigh`. **v0.3.10:** for the exact loaded
 Qwen3.8-27B identities (`qwen/qwen3.8-27b`, `qwen3.8-27b`, and
 `mlx-community/qwen3.8-27b-4bit`, case-insensitive), `high` and `max` MUST
 render as `xhigh`, the vendor template's highest supported level. **v0.3.26:**
@@ -1609,10 +1642,11 @@ encoder also receive it (Inkling 2 renders it as a `<|content_thinking|>`
 frame before the turn's content, for every assistant turn). An assistant
 message's string `reasoning` is read as `reasoning_content` when the message
 has no string `reasoning_content`; **v0.3.22:** an empty `reasoning_content`
-counts as absent, so a non-empty `reasoning` is read.
+counts as absent, so a non-empty `reasoning` is read. **v0.3.32:** the
+Muse-Glimmer template also receives it, for every assistant turn.
 
-**History reasoning restore (v0.3.21, v0.3.22).** For the `inkling2`
-grammar (v0.3.22; every other family renders history reasoning exactly as
+**History reasoning restore (v0.3.21, v0.3.22).** For the `inkling2` and
+(v0.3.32) `muse` grammars (v0.3.22; every other family renders history reasoning exactly as
 sent, per `SPEC-018-R008`), the provider MUST keep the reasoning of each
 assistant turn it generates for a request that carries a conversation key,
 and MUST put it back on an assistant history message of a later request that

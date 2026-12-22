@@ -226,7 +226,7 @@ final class GrammarConstraintState: @unchecked Sendable, Equatable {
             if isRequired(request) {
                 func constrained(_ format: ToolSelectionPolicy.CallFormat) throws -> GrammarConstraintState? {
                     guard let language = try GrammarTemplates.grammar(
-                        for: request, traits: request.outputTraits, qwenCallFormat: format) else { return nil }
+                        for: request, traits: request.outputTraits, qwenCallFormat: format, museToolFraming: true) else { return nil }
                     return try prepareChecked(
                         grammar: .sequence([.zeroOrMore(.bytes(Set(" \t\r\n".utf8))), language]), request: request,
                         tokenizer: tokenizer, configuration: configuration, eosTokenIDs: eosTokenIDs, callOpenTokenID: nil)

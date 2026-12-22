@@ -554,6 +554,10 @@ enum ReasoningOutput {
         /// (`Inkling.lead`), then the whole output. An undecided lead is
         /// still reasoning.
         case afterInklingThink
+        /// Muse-Glimmer: the answer, outside every `to=self` frame
+        /// (`Muse.requestStop`). The close tag and lead below only place the
+        /// stop-token filter's cut; an undecided lead is still reasoning.
+        case afterMuseThink
 
         init(_ reasoningOpen: Bool) { self = reasoningOpen ? .afterThink : .whole }
 
@@ -564,6 +568,7 @@ enum ReasoningOutput {
             case .whole, .afterThink: return nil
             case .afterMiniMaxThink: return MiniMax.lead(text) == .answer
             case .afterInklingThink: return Inkling.lead(text) == .answer
+            case .afterMuseThink: return Muse.lead(text) == .answer
             }
         }
 
@@ -573,6 +578,7 @@ enum ReasoningOutput {
             case .whole, .afterThink: return nil
             case .afterMiniMaxThink: return MiniMax.closeTag
             case .afterInklingThink: return Inkling.endMessage
+            case .afterMuseThink: return Muse.eom
             }
         }
 
@@ -588,6 +594,7 @@ enum ReasoningOutput {
             case .afterThink: return ReasoningOutput.closeTag
             case .afterMiniMaxThink: return MiniMax.lead(text) == .answer ? nil : MiniMax.closeTag
             case .afterInklingThink: return Inkling.lead(text) == .answer ? nil : Inkling.endMessage
+            case .afterMuseThink: return Muse.lead(text) == .answer ? nil : Muse.eom
             }
         }
     }

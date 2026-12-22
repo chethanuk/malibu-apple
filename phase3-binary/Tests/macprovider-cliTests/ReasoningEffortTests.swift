@@ -106,6 +106,14 @@ final class ReasoningEffortTests: XCTestCase {
         return try template.render(context)
     }
 
+    func testMuseGlimmerEffortsMapToItsTemplateLevels() throws {
+        let model = "Duckets/Muse-Glimmer-1.5-30B-MLX-4bit"
+        for (effort, level) in [("none", "low"), ("minimal", "low"), ("low", "low"), ("medium", "medium"),
+                                ("high", "high"), ("xhigh", "xhigh"), ("max", "xhigh")] {
+            XCTAssertEqual(try request(model: model, effort: effort).templateReasoningEffort(for: model), level, effort)
+        }
+    }
+
     func testEffortTemplatesRenderNoneAndMinimalExactlyLikeLow() throws {
         for (model, path, marker) in [
             ("zai-org/glm-5.3-flash", "glm53-chat-template/chat_template.jinja", "Reasoning Effort: Low"),

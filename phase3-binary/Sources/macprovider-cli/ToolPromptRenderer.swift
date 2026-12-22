@@ -93,9 +93,16 @@ enum ToolPromptRenderer {
         }
         // Gemma 4 writes nested object keys unquoted too, so every depth is
         // held to the charset there; other templates quote nested keys.
-        guard object.keys.allSatisfy({ grammar == .lfm2
-            ? ToolCallGrammar.isLFMIdentifier($0)
-            : ToolCallParser.isValidToolParameterName($0) }),
+        // Muse's template escapes keys as attributes, so every name its parser
+        // accepts can be replayed (`&`, `'` and `>` show as entities).
+        func isValidName(_ name: String) -> Bool {
+            switch grammar {
+            case .lfm2?: return ToolCallGrammar.isLFMIdentifier(name)
+            case .muse?: return GrammarTemplates.isValidMusePropertyName(name)
+            default: return ToolCallParser.isValidToolParameterName(name)
+            }
+        }
+        guard object.keys.allSatisfy(isValidName),
               grammar != .gemma4 || nestedKeysAreSafe(parsed) else {
             throw APIError(status: 400, message: "Tool history names are outside the tool-call grammar", code: grammar == .lfm2 ? "unsupported_tool_schema" : "invalid_tools")
         }

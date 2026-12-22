@@ -146,6 +146,8 @@ final class GrammarTemplatesParserTests: XCTestCase {
             return ns + "<tool_call>\n" + ns + "<invoke name=\"" + name + "\">" + ns + "<city>Paris" + ns + "</city>" + ns + "</invoke>\n" + ns + "</tool_call>"
         case .inkling2:
             return "<|message_model|>" + name + "<|content_invoke_tool_json|>{\"name\":\"" + name + "\",\"args\":{\"city\":\"Paris\"}}<|end_message|>"
+        case .muse:
+            return "<atem:function_calls>\n<atem:invoke name=\"" + name + "\">\n<atem:parameter name=\"city\">Paris</atem:parameter>\n</atem:invoke>\n</atem:function_calls>"
         }
     }
 

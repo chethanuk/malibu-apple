@@ -9,7 +9,8 @@ import Foundation
 /// client that keeps only `content` and `tool_calls` then shows the model a
 /// history it never wrote, and the prompt no longer matches the conversation
 /// cache past that turn. Other families keep their own history handling
-/// (SPEC-018-R008); the runtime records and restores only for `.inkling2`.
+/// (SPEC-018-R008); the runtime records and restores only for `.inkling2` and
+/// `.muse`.
 ///
 /// - Scope: one entry per generated turn, keyed by the request model, the
 ///   conversation key, the conversation before the turn and the turn's own

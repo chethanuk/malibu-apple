@@ -112,6 +112,8 @@ malibu-cli consume run \
 
 Contract details live in [SPEC-045](specs/SPEC-045-local-consumer-endpoint-mode.md).
 
+`consume` prices requests only from the signed rate card. Routed models priced outside it (listed only in the merged view `GET /v1/rate-card?include_routed=1`) have no signed row, so `consume` refuses them with `local_pricing_unavailable` (or, with `--allow-unpriced`, reserves the whole remaining budget). Call `https://api.malibu.tech/v1` directly for those models.
+
 ## Calling the Malibu API
 
 Developers can call the live network directly with any OpenAI SDK at `https://api.malibu.tech/v1`:

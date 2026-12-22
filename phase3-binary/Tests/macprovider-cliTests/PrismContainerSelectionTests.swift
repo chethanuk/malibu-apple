@@ -7,6 +7,15 @@ final class PrismContainerSelectionTests: XCTestCase {
         XCTAssertTrue(selects(["model_type": "prism_hadamard_qwen35"]))
     }
 
+    func testMuseGlimmerUsesVLMContainer() {
+        XCTAssertTrue(ModelRuntime.usesVLMContainer(
+            configJSONData: try! JSONSerialization.data(withJSONObject: ["model_type": "muse_glimmer"])))
+        XCTAssertFalse(ModelRuntime.usesVLMContainer(
+            configJSONData: try! JSONSerialization.data(withJSONObject: ["model_type": "muse_glimmer_text"])))
+        XCTAssertTrue(ModelRuntime.usesPrismVLMContainer(
+            configJSONData: try! JSONSerialization.data(withJSONObject: ["model_type": "prism_hadamard_qwen35"])))
+    }
+
     func testOrdinaryModelsKeepTheirLoader() {
         for modelType in ["qwen3_5", "qwen3_5_text", "llama", "prism_hadamard_qwen35_text",
                           "prism_hadamard_qwen35-evil", "PRISM_HADAMARD_QWEN35"] {

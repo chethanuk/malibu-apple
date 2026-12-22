@@ -35,6 +35,7 @@ struct ControlTokenTable: Sendable, Equatable {
         "]<]minimax[>[", "<mm:think>", "</mm:think>",
         "<|message_model|>", "<|content_thinking|>", "<|content_text|>", "<|content_tool_error|>",
         "<|content_invoke_tool_text|>", "<|content_invoke_tool_json|>", "<|end_message|>",
+        "<|start|>", "<|message|>", "<|eom|>", "<|eot|>",
     ]
 
     let idsByText: [String: Int]
@@ -873,6 +874,9 @@ enum LargeStackThread {
 /// The mark goes before the last scalar of an occurrence, which arrives with
 /// the token that completes the occurrence: marking stays prefix-stable for
 /// incremental decoders.
+///
+/// Two marks in a row are a Muse frame break (`ReasoningOutput.Muse.frameBreak`);
+/// no other code may write such a pair.
 enum ControlTextShield {
     // A noncharacter cannot be written as a literal.
     static let mark = Unicode.Scalar(UInt32(0xFDD0))!

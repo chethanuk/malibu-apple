@@ -212,10 +212,14 @@ extension ModelRuntime {
         /// (`StopScope.closeTag(for:)`).
         private var miniMaxAnswerLead = false
         private let counter = WorkCounter()
+        /// Muse rows with request stops: the stops run over the answer frames
+        /// of the text this filter gives without them.
+        private let museBase: IncrementalStreamFilter?
+        private var museStop: IncrementalMuseRequestStop
 
         /// UTF-8 bytes the filter has stripped or searched, summed over
         /// calls (test hook for the complexity guard).
-        var scannedUTF8: Int { counter.value }
+        var scannedUTF8: Int { counter.value + (museBase?.scannedUTF8 ?? 0) }
         /// Whole-text restarts (test observability).
         private(set) var restartCount = 0
         /// The longest uncommitted raw tail seen, in UTF-8 bytes.
@@ -225,6 +229,9 @@ extension ModelRuntime {
             self.stopTokenFilter = stopTokenFilter
             self.requestStops = requestStops.filter { !$0.isEmpty }
             self.mode = mode
+            museStop = IncrementalMuseRequestStop(requestStops: self.requestStops)
+            museBase = mode == .streamingSafePrefix(reasoningOpen: .afterMuseThink) && !self.requestStops.isEmpty
+                ? IncrementalStreamFilter(stopTokenFilter: stopTokenFilter, requestStops: [], mode: mode) : nil
             start()
         }
 
@@ -238,6 +245,10 @@ extension ModelRuntime {
         func update(_ text: String, unchangedPrefixUTF8: Int? = nil) -> (text: String, hitStop: Bool) {
             var raw = text
             raw.makeContiguousUTF8()
+            if let museBase {
+                let safe = museBase.update(raw, unchangedPrefixUTF8: unchangedPrefixUTF8).text
+                return ModelRuntime.museStreamingSafePrefix(safe, stops: &museStop)
+            }
             let needed = dependentPrefixUTF8
             if needed > 0 {
                 let unchanged = raw.utf8.count >= needed
@@ -1093,6 +1104,7 @@ struct IncrementalToolStopText {
     private var reasoningSplit = IncrementalReasoningSplit()
     private var miniMaxReasoningSplit = IncrementalMiniMaxReasoningSplit(keepsReasoning: false)
     private var inklingReasoningSplit = IncrementalInklingReasoningSplit(keepsReasoning: false)
+    private var museReasoningSplit = IncrementalMuseReasoningSplit(keepsReasoning: false)
     private var toolText: IncrementalToolText
 
     init(observer: NativeToolCallStreamEmitter) {
@@ -1101,7 +1113,7 @@ struct IncrementalToolStopText {
     }
 
     var restartCount: Int {
-        reasoningSplit.restartCount + miniMaxReasoningSplit.restartCount + inklingReasoningSplit.restartCount + toolText.restartCount
+        reasoningSplit.restartCount + miniMaxReasoningSplit.restartCount + inklingReasoningSplit.restartCount + museReasoningSplit.restartCount + toolText.restartCount
     }
     var maxUncommittedUTF8: Int { toolText.maxUncommittedUTF8 }
     /// The prose state the last observed text starts from (`IncrementalToolText.reducedStart`).
@@ -1123,6 +1135,9 @@ struct IncrementalToolStopText {
         case .afterInklingThink:
             // Only the answer, outside every thinking frame, holds calls.
             text = inklingReasoningSplit.splitStreamingPrefix(text).answer
+        case .afterMuseThink:
+            // Only the answer, outside every `to=self` segment, holds calls.
+            text = museReasoningSplit.splitStreamingPrefix(text).answer
         case .whole:
             break
         }
@@ -1150,6 +1165,8 @@ struct IncrementalToolText {
     /// its marker, so no cut follows a `]` (the reduced text would start with
     /// the whole token and stream no prose).
     private let holdsAfterBracket: Bool
+    /// Muse: as `QuotedCallMarkup.Scanner`, each frame starts unquoted.
+    private let endsQuotingAtFrameBreak: Bool
     private var previous = ""
     private var cut = 0
     /// No cut is possible while the text's first `frozenThrough` bytes stay
@@ -1182,6 +1199,7 @@ struct IncrementalToolText {
         self.bracesMatter = bracesMatter
         self.qwenBareCalls = qwenBareCalls
         holdsAfterBracket = markers.contains(ToolCallParser.miniMaxMarker)
+        endsQuotingAtFrameBreak = markers.contains(ToolCallParser.museBlockOpen)
     }
 
     /// `kept + reduced` is `text`; the streamer gets `reduced`.
@@ -1299,7 +1317,13 @@ struct IncrementalToolText {
                 return
             }
             // Each committed segment is read once into the prose state.
-            for scalar in segment.unicodeScalars { proseAtCut.consume(scalar) }
+            var read = segment[...]
+            if endsQuotingAtFrameBreak,
+               let frame = segment.range(of: ReasoningOutput.Muse.frameBreak, options: [.literal, .backwards]) {
+                proseAtCut = QuotedCallMarkup.ProseState()
+                read = segment[frame.upperBound...]
+            }
+            for scalar in read.unicodeScalars { proseAtCut.consume(scalar) }
             cut += segment.utf8.count
             return
         }

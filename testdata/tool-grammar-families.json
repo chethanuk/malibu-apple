@@ -53,6 +53,9 @@
     {"model": "sage-s2.1-flash-oq4e-mtp", "family": "glm"},
     {"model": "hygaard/sage-s2.1-flash-oq4e-mtp-v2", "family": ""},
     {"model": "other/sage-s2.1-flash", "family": ""},
+    {"model": "Duckets/Muse-Glimmer-1.5-30B-MLX-4bit", "family": "muse"},
+    {"model": "local/muse_glimmer-text", "family": "muse"},
+    {"model": "other/model-museglimmer", "family": ""},
     {"model": "mistralai/Mistral-Small-3.2-24B-Instruct", "family": ""}
   ]
 }

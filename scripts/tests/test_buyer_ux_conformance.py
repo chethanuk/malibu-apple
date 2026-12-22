@@ -290,6 +290,11 @@ class BuyerUXConformanceTests(unittest.TestCase):
             self.assertEqual(bux.tool_grammar_family(model), "inkling2")
             inkling = bux.advertised_capabilities(model)
             self.assertEqual((inkling["tools"], inkling["tool_choice"], inkling["reasoning"]), (True, ["auto", "none"], True))
+        # Muse-Glimmer has an ATEM tool grammar and recipient-routed reasoning.
+        for model in ("Duckets/Muse-Glimmer-1.5-30B-MLX-4bit", "local/muse_glimmer-text"):
+            self.assertEqual(bux.tool_grammar_family(model), "muse")
+            muse = bux.advertised_capabilities(model)
+            self.assertEqual((muse["tools"], muse["tool_choice"], muse["reasoning"]), (True, ["auto", "none"], True))
 
     def test_tool_grammar_family_matches_the_shared_fixture(self):
         """#2355: one fixture for the Swift, Go, gateway and Python copies."""
@@ -322,6 +327,44 @@ class BuyerUXConformanceTests(unittest.TestCase):
             leak = chat({"content": content}, "stop")
             self.assertEqual(self.run_with(plain=leak)["checks"]["no_reasoning_leak"]["status"], bux.FAIL, content)
         self.assertFalse(bux._leaks_reasoning("The frame is content_text without its token."))
+
+    def test_muse_frame_markup_is_a_leak(self):
+        """Muse channel frames must never reach content."""
+        def with_content(content):
+            body = json.loads(GOOD["plain"].body)
+            body["choices"][0]["message"]["content"] = content
+            return ok(body)
+
+        control = self.run_with(plain=GOOD["plain"])
+        self.assertEqual(control["checks"]["no_reasoning_leak"]["status"], bux.PASS)
+        for content in ("<|start|>assistant to=user<|message|>4<|eot|>",
+                        "2+2 is 4.<|start|>assistant to=self<|message|>thinking<|eom|>",
+                        "<|message|>still thinking"):
+            result = self.run_with(plain=with_content(content))
+            check = result["checks"]["no_reasoning_leak"]
+            self.assertEqual(check["status"], bux.FAIL, content)
+            self.assertIn("reasoning markup in content", check["detail"], content)
+        self.assertFalse(bux._leaks_reasoning("The channel frame names a message."))
+
+        reasoning_body = json.loads(GOOD["plain"].body)
+        reasoning_body["choices"][0]["message"]["reasoning_content"] = "<|eom|>"
+        reasoning_check = self.run_with(plain=ok(reasoning_body))["checks"]["no_reasoning_leak"]
+        self.assertEqual(reasoning_check["status"], bux.FAIL)
+        self.assertIn("reasoning markup in reasoning_content", reasoning_check["detail"])
+
+        message_body = json.loads(GOOD["messages"].body)
+        message_body["content"][0]["thinking"] = "<|eom|>"
+        thinking_check = self.run_with(messages=ok(message_body))["checks"]["messages_beta_thinking"]
+        self.assertEqual(thinking_check["status"], bux.FAIL)
+        self.assertIn("reasoning markup in a text block", thinking_check["detail"])
+
+        events = list(GOOD["stream"].sse())
+        bad_reasoning = [{"choices": [{"index": 0, "delta": {"reasoning_content": "<|eom|>"}, "finish_reason": None}]}]
+        stream_check = self.run_with(
+            stream=sse(*(events[:1] + bad_reasoning + events[1:]))
+        )["checks"]["stream_tool_deltas"]
+        self.assertEqual(stream_check["status"], bux.FAIL)
+        self.assertIn("reasoning markup in streamed reasoning_content", stream_check["detail"])
 
 
 class RetryAndSamplingTests(unittest.TestCase):

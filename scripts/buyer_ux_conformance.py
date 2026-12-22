@@ -211,10 +211,12 @@ def _tool_calls_ok(choice: dict, name: str = "read_file") -> str | None:
 
 # MiniMax M3 wraps reasoning in <mm:think> (#2189); neither tag contains the other.
 # Inkling 2 frames every message with special tokens (#2467): a frame marker in
-# content or reasoning means the provider did not split the frames.
+# content or reasoning means the provider did not split the frames. Muse Glimmer
+# uses `<|start|>assistant to=…<|message|>…<|eot|>/<|eom|>` channel frames.
 REASONING_MARKUP = (
     "<think>", "</think>", "<mm:think>", "</mm:think>",
     "<|message_model|>", "<|content_thinking|>", "<|content_text|>", "<|end_message|>",
+    "<|start|>", "<|message|>", "<|eot|>", "<|eom|>",
 )
 
 
@@ -243,8 +245,10 @@ def check_stream_tool_deltas(transport: Transport, model: str) -> tuple[str, str
     calls: dict[int, dict] = {}
     finish = None
     usage = False
-    # Markup split across deltas is only visible in the assembled content.
+    # Markup split across deltas is only visible in the assembled content and
+    # reasoning_content streams.
     content = ""
+    reasoning = ""
     for event in resp.sse():
         if "error" in event:
             return FAIL, f"stream error {event['error'].get('code')!r}"
@@ -253,8 +257,11 @@ def check_stream_tool_deltas(transport: Transport, model: str) -> tuple[str, str
             finish = choice.get("finish_reason") or finish
             delta = choice.get("delta") or {}
             content += delta.get("content") or ""
+            reasoning += delta.get("reasoning_content") or ""
             if _leaks_reasoning(content):
                 return FAIL, "reasoning markup in streamed content"
+            if _leaks_reasoning(reasoning):
+                return FAIL, "reasoning markup in streamed reasoning_content"
             for tc in delta.get("tool_calls") or []:
                 index = tc.get("index")
                 if not isinstance(index, int) or index < 0:
@@ -315,6 +322,9 @@ def check_no_reasoning_leak(transport: Transport, model: str, reasoning_model: b
     content = message.get("content") or ""
     if _leaks_reasoning(content):
         return FAIL, "reasoning markup in content"
+    reasoning = message.get("reasoning_content") or ""
+    if _leaks_reasoning(reasoning):
+        return FAIL, "reasoning markup in reasoning_content"
     if not content.strip():
         return FAIL, "empty content"
     if reasoning_model:
@@ -370,7 +380,7 @@ def check_messages(transport: Transport, model: str, reasoning_model: bool) -> t
     kinds = [b.get("type") for b in blocks]
     if "text" not in kinds or body.get("type") != "message":
         return FAIL, f"content blocks {kinds}"
-    if any(_leaks_reasoning(b.get("text") or "") for b in blocks):
+    if any(_leaks_reasoning(b.get("text") or b.get("thinking") or "") for b in blocks):
         return FAIL, "reasoning markup in a text block"
     if reasoning_model and kinds[0] != "thinking":
         return FAIL, "reasoning model returned no leading thinking block"
@@ -659,6 +669,8 @@ def tool_grammar_family(model: str) -> str:
         return "minimax"
     if "inkling-2" in m or "inkling2" in m:
         return "inkling2"
+    if "muse-glimmer" in m or "muse_glimmer" in m:
+        return "muse"
     return ""
 
 
@@ -672,7 +684,7 @@ def advertised_capabilities(model_id: str) -> dict:
     return {
         "tools": tools,
         "tool_choice": modes,
-        "reasoning": any(f in m for f in ("glm-5", "gpt-oss", "deepseek-v4", "inkling-2", "inkling2")),
+        "reasoning": any(f in m for f in ("glm-5", "gpt-oss", "deepseek-v4", "inkling-2", "inkling2", "muse-glimmer", "muse_glimmer")),
         "response_format": True,
         "messages": True,
         "responses": True,

@@ -15419,10 +15419,11 @@ maxTokens: maxTokens,
             let after = try NativeVisionProfile.load(
                 modelID: NativeVisionProfile.modelID, directory: directory, artifactSHA256: before?.artifactSHA256)
             guard before == after else { throw NativeVisionProfile.identityError() }
-        } else if usesPrismVLMContainer(
+        } else if usesVLMContainer(
             configJSONData: try Data(contentsOf: directory.appendingPathComponent("config.json"))
         ) {
             // Prism keeps the vendor vision tower and packed Hadamard projections.
+            // Muse-Glimmer is a VLM architecture even on its text serving path.
             // Selecting its loader does not advertise a qualified vision profile.
             container = try await VLMModelFactory.shared.loadContainer(from: directory, using: tokenizerLoader)
             // Deferred vision weights belong to the factory's private snapshot.
@@ -15441,13 +15442,24 @@ maxTokens: maxTokens,
         return config["model_type"] as? String == "prism_hadamard_qwen35"
     }
 
+    /// Model types that only the VLM factory registers. Muse-Glimmer uses the
+    /// VLM loader for its text path because its architecture is a VLM.
+    nonisolated static func usesVLMContainer(configJSONData: Data) -> Bool {
+        if usesPrismVLMContainer(configJSONData: configJSONData) { return true }
+        guard let config = try? JSONSerialization.jsonObject(with: configJSONData) as? [String: Any] else {
+            return false
+        }
+        return config["model_type"] as? String == "muse_glimmer"
+    }
+
     /// Whether `loadLocalContainer` can build a model of `modelType` when an
     /// autotune probe loads the catalog row `modelID` by path: the VLM
     /// registry for the native-vision profile's row (the probe child gets the
-    /// row's verified catalog binding, #2494) and for the Prism type, the LLM
+    /// row's verified catalog binding, #2494), Prism and Muse-Glimmer, the LLM
     /// registry otherwise (#2485).
     nonisolated static func probeLoadsModelType(_ modelType: String, modelID: String? = nil) async -> Bool {
-        if modelType == "prism_hadamard_qwen35" || NativeVisionProfile.supports(modelID: modelID) {
+        if modelType == "prism_hadamard_qwen35" || modelType == "muse_glimmer"
+            || NativeVisionProfile.supports(modelID: modelID) {
             return await VLMTypeRegistry.shared.contains(modelType)
         }
         return await LLMTypeRegistry.shared.contains(modelType)
@@ -17331,6 +17343,10 @@ maxTokens: maxTokens,
         hasToolCalls: Bool = false
     ) -> String? {
         guard !hasToolCalls else { return nil }
+        if reasoningOpen == .afterMuseThink {
+            let stripped = stopTokenFilter.stripping(from: text, joiner: ControlTextShield.markString)
+            return ReasoningOutput.Muse.requestStop(in: stripped, requestStops: requestStops)?.stop
+        }
         let visible: String
         if let closeTag = reasoningOpen.closeTag(for: text) {
             guard let close = text.range(of: closeTag) else { return nil }
@@ -17374,6 +17390,12 @@ maxTokens: maxTokens,
             // EOS and every other control token are stripped as usual.
             let frameMarkers = Set(ReasoningOutput.Inkling.tags)
             return StopTokenFilter(tokens: filter.tokens.filter { !frameMarkers.contains($0) })
+        case .muse?:
+            // Muse-Glimmer: the channel markers are special tokens. The
+            // reasoning split reads and removes them; EOS tokens still end
+            // generation outside this filter.
+            let frameMarkers = Set(ReasoningOutput.Muse.tags)
+            return StopTokenFilter(tokens: filter.tokens.filter { !frameMarkers.contains($0) })
         default:
             return filter
         }
@@ -17385,7 +17407,14 @@ maxTokens: maxTokens,
         requestStops: [String],
         reasoningOpen: ReasoningOutput.StopScope
     ) -> (text: String, hitStop: Bool) {
-        ReasoningOutput.filtering(text, stopTokenFilter: stopTokenFilter, reasoningOpen: reasoningOpen) {
+        if reasoningOpen == .afterMuseThink, requestStops.contains(where: { !$0.isEmpty }) {
+            let stripped = stopTokenFilter.stripping(from: text, joiner: ControlTextShield.markString)
+            guard let stop = ReasoningOutput.Muse.requestStop(in: stripped, requestStops: requestStops) else {
+                return (stripped, false)
+            }
+            return (String(stripped[..<IncrementalEmitterText.index(stripped, utf8Offset: stop.offset)]), true)
+        }
+        return ReasoningOutput.filtering(text, stopTokenFilter: stopTokenFilter, reasoningOpen: reasoningOpen) {
             applyOutputFilters($0, stopTokenFilter: stopTokenFilter, requestStops: requestStops)
         }
     }
@@ -18091,6 +18120,18 @@ maxTokens: maxTokens,
         return decode(Array(prefixTokens)).utf8.count
     }
 
+    /// `safe`, a Muse streaming prefix, up to a request stop, or without the
+    /// answer tail that may still become one.
+    static func museStreamingSafePrefix(
+        _ safe: String, stops: inout IncrementalMuseRequestStop
+    ) -> (text: String, hitStop: Bool) {
+        if let stop = stops.find(in: safe) {
+            return (String(safe[..<IncrementalEmitterText.index(safe, utf8Offset: stop.offset)]), true)
+        }
+        let held = stops.candidateStart.map { String(safe[..<IncrementalEmitterText.index(safe, utf8Offset: $0)]) }
+        return (withoutIncompleteUTF8Tail(held ?? safe), false)
+    }
+
     /// Incremental twin: `IncrementalStreamFilter` (`.streamingSafePrefix`).
     static func streamingSafePrefix(
         _ text: String,
@@ -18098,7 +18139,13 @@ maxTokens: maxTokens,
         requestStops: [String],
         reasoningOpen: ReasoningOutput.StopScope
     ) -> (text: String, hitStop: Bool) {
-        ReasoningOutput.filtering(text, stopTokenFilter: stopTokenFilter, reasoningOpen: reasoningOpen) {
+        if reasoningOpen == .afterMuseThink, requestStops.contains(where: { !$0.isEmpty }) {
+            let safe = streamingSafePrefix(
+                text, stopTokenFilter: stopTokenFilter, requestStops: [], reasoningOpen: reasoningOpen).text
+            var stops = IncrementalMuseRequestStop(requestStops: requestStops)
+            return museStreamingSafePrefix(safe, stops: &stops)
+        }
+        return ReasoningOutput.filtering(text, stopTokenFilter: stopTokenFilter, reasoningOpen: reasoningOpen) {
             streamingSafePrefix($0, stopTokenFilter: stopTokenFilter, requestStops: requestStops)
         }
     }
@@ -18327,6 +18374,7 @@ maxTokens: maxTokens,
             // call frames, outside every thinking frame.
             let miniMax = splitsMiniMaxReasoning(request)
             let inkling = splitsInklingReasoning(request)
+            let muse = splitsMuseReasoning(request)
             var reasoning: ReasoningOutput.Split?
             var answer = filteredText
             if request.outputTraits.reasoningOpen {
@@ -18339,6 +18387,10 @@ maxTokens: maxTokens,
             } else if inkling {
                 let split = ReasoningOutput.Inkling.split(filteredText)
                 if ReasoningOutput.Inkling.reasoned(filteredText) { reasoning = split }
+                answer = split.answer
+            } else if muse {
+                let split = ReasoningOutput.Muse.split(filteredText)
+                if ReasoningOutput.Muse.reasoned(filteredText) { reasoning = split }
                 answer = split.answer
             }
             if try stripsStrayThinkTags(request) {
@@ -18365,6 +18417,8 @@ maxTokens: maxTokens,
                             ? ReasoningOutput.MiniMax.reasoningTokenCount(tokenIDs: generatedTokenIDs, decode: decode)
                             : inkling
                             ? ReasoningOutput.Inkling.reasoningTokenCount(tokenIDs: generatedTokenIDs, decode: decode)
+                            : muse
+                            ? ReasoningOutput.Muse.reasoningTokenCount(tokenIDs: generatedTokenIDs, decode: decode)
                             : ReasoningOutput.reasoningTokenCount(tokenIDs: generatedTokenIDs, decode: decode)
                     )
                 )
@@ -18386,6 +18440,8 @@ maxTokens: maxTokens,
                         ? ReasoningOutput.MiniMax.reasoningTokenCount(tokenIDs: generatedTokenIDs, decode: decode)
                         : inkling
                         ? ReasoningOutput.Inkling.reasoningTokenCount(tokenIDs: generatedTokenIDs, decode: decode)
+                        : muse
+                        ? ReasoningOutput.Muse.reasoningTokenCount(tokenIDs: generatedTokenIDs, decode: decode)
                         : ReasoningOutput.reasoningTokenCount(tokenIDs: generatedTokenIDs, decode: decode)
                 )
             }
@@ -18690,6 +18746,9 @@ maxTokens: maxTokens,
         case .afterInklingThink:
             // Only the answer, outside every thinking frame, holds calls.
             text = ReasoningOutput.Inkling.splitStreamingPrefix(text).answer
+        case .afterMuseThink:
+            // Only the answer, outside every `to=self` segment, holds calls.
+            text = ReasoningOutput.Muse.splitStreamingPrefix(text).answer
         case .whole:
             break
         }
@@ -18739,6 +18798,12 @@ maxTokens: maxTokens,
             if toolGrammar(for: request) == .inkling2,
                let frame = text.range(of: ReasoningOutput.Inkling.messageModel) {
                 return (ReasoningOutput.Inkling.strippingMarkers(String(text[..<frame.lowerBound])), [])
+            }
+            // Muse-Glimmer: without declared tools a complete ATEM call block
+            // is undeclared markup, but an opener in prose or in quoted text
+            // is not a call; only structural complete blocks are removed.
+            if toolGrammar(for: request) == .muse {
+                return (ToolCallParser.museProseStrippingCompleteBlocks(text), [])
             }
             return (text, [])
         }
@@ -18805,12 +18870,17 @@ maxTokens: maxTokens,
         !request.outputTraits.reasoningOpen && toolGrammar(for: request) == .inkling2
     }
 
+    static func splitsMuseReasoning(_ request: ChatCompletionRequest) -> Bool {
+        !request.outputTraits.reasoningOpen && toolGrammar(for: request) == .muse
+    }
+
     /// The text request stops run over (`ReasoningOutput.StopScope`). Rows
     /// other than `.whole` carry no request stop-token sequences: a stop in
     /// the reasoning must not end them, so the text filters end them.
     static func reasoningStopScope(_ request: ChatCompletionRequest) -> ReasoningOutput.StopScope {
         if request.outputTraits.reasoningOpen { return .afterThink }
         if splitsInklingReasoning(request) { return .afterInklingThink }
+        if splitsMuseReasoning(request) { return .afterMuseThink }
         return splitsMiniMaxReasoning(request) ? .afterMiniMaxThink : .whole
     }
 
@@ -19021,7 +19091,7 @@ maxTokens: maxTokens,
         }
         // Each native template owns its reasoning-history scope. Preserve
         // assistant reasoning only for the exact families that render it.
-        let historyReasoning = (grammar == .glm || grammar == .lfm2 || grammar == .inkling2
+        let historyReasoning = (grammar == .glm || grammar == .lfm2 || grammar == .inkling2 || grammar == .muse
             || (grammar == .qwen && ChatCompletionRequest.usesQwen38Template(
                 modelID: toolSelectionModelID ?? request.model))) && messages.contains {
             $0.role == .assistant && $0.reasoningContent?.isEmpty == false
@@ -19057,7 +19127,7 @@ maxTokens: maxTokens,
     /// restores reasoning for. Every other family renders history reasoning
     /// as the client sent it (SPEC-018-R008).
     static func restoresHistoryReasoning(grammar: ToolCallGrammar?) -> Bool {
-        grammar == .inkling2
+        grammar == .inkling2 || grammar == .muse
     }
 
     /// SPEC-018-R011: the request's messages with the reasoning this provider
@@ -19278,6 +19348,9 @@ maxTokens: maxTokens,
         }
         // The renderer reads the grammar while it builds the prompt.
         request.outputState.resolve(RequestOutputTraits(toolGrammar: grammar))
+        // Admission knows only the model ID; a template may resolve to Muse
+        // under another name.
+        if grammar == .muse { try ToolSelectionPolicy.validateMuseToolNames(request) }
         return grammar
     }
 
@@ -19902,6 +19975,7 @@ struct SerialStreamingTextEmitter {
     /// Inkling 2 rows (#2467): thinking frames stream as `reasoning_content`
     /// (`ReasoningOutput.Inkling`).
     private var splitsInklingReasoning: Bool { stopScope == .afterInklingThink }
+    private var splitsMuseReasoning: Bool { stopScope == .afterMuseThink }
     private let stripsStrayThinkTags: Bool
     private(set) var emittedReasoning = ""
     private var toolStreamer: NativeToolCallStreamEmitter
@@ -19920,12 +19994,14 @@ struct SerialStreamingTextEmitter {
     private var reasoningSplit = IncrementalReasoningSplit()
     private var miniMaxReasoningSplit = IncrementalMiniMaxReasoningSplit()
     private var inklingReasoningSplit = IncrementalInklingReasoningSplit()
+    private var museReasoningSplit = IncrementalMuseReasoningSplit()
     private var strayTagRemoval = IncrementalStrayTagRemoval()
     private var toolText: IncrementalToolText
+    private var museNoToolsProse = ToolCallParser.MuseStreamingProsePrefix()
     private var usesReferenceText = false
 
     var incrementalRestartCount: Int {
-        reasoningSplit.restartCount + miniMaxReasoningSplit.restartCount + inklingReasoningSplit.restartCount
+        reasoningSplit.restartCount + miniMaxReasoningSplit.restartCount + inklingReasoningSplit.restartCount + museReasoningSplit.restartCount
             + strayTagRemoval.restartCount + toolText.restartCount
     }
 
@@ -19992,6 +20068,10 @@ struct SerialStreamingTextEmitter {
                 split = usesReferenceText
                     ? ReasoningOutput.Inkling.splitStreamingPrefix(candidate.text)
                     : inklingReasoningSplit.splitStreamingPrefix(candidate.text)
+            } else if splitsMuseReasoning {
+                split = usesReferenceText
+                    ? ReasoningOutput.Muse.splitStreamingPrefix(candidate.text)
+                    : museReasoningSplit.splitStreamingPrefix(candidate.text)
             } else if splitsMiniMaxReasoning {
                 split = usesReferenceText
                     ? ReasoningOutput.MiniMax.splitStreamingPrefix(candidate.text)
@@ -20025,6 +20105,13 @@ struct SerialStreamingTextEmitter {
         if splitsInklingReasoning, !streamToolsIncrementally,
            let frame = candidate.text.range(of: ReasoningOutput.Inkling.messageModel) {
             candidate.text = String(candidate.text[..<frame.lowerBound])
+        }
+        // Muse-Glimmer: without declared tools an ATEM block is an undeclared
+        // call; the final parse removes it, so its markup never streams.
+        if splitsMuseReasoning, !streamToolsIncrementally {
+            candidate.text = usesReferenceText
+                ? ToolCallParser.museStreamingVisiblePrefix(candidate.text)
+                : museNoToolsProse.visiblePrefix(of: candidate.text)
         }
         if stripsStrayThinkTags {
             candidate.text = usesReferenceText
@@ -20109,6 +20196,7 @@ struct SerialStreamingTextEmitter {
         var finalText = finalText
         if reasoningOpen || stopScope.splitsBlocks {
             let split = splitsInklingReasoning ? ReasoningOutput.Inkling.split(finalText)
+                : splitsMuseReasoning ? ReasoningOutput.Muse.split(finalText)
                 : splitsMiniMaxReasoning ? ReasoningOutput.MiniMax.split(finalText) : ReasoningOutput.split(finalText)
             let rest = ModelRuntime.streamDelta(from: emittedReasoning, to: parsed.reasoningContent ?? split.reasoning)
             if !rest.isEmpty {
@@ -20291,6 +20379,9 @@ struct NativeToolCallStreamEmitter {
     /// call (the same bytes parse the same way).
     private var endScan: IncrementalDelimiterScan
     private var unparsedCandidate: (text: String, start: Int, end: Int)?
+    /// Muse: the answer from its first block opener on, read once.
+    private var museCursor = MuseFeedCursor()
+    private var museBlocks = MuseBlockReader(dropsCutBlocks: true)
     /// Quoted Qwen/GLM call syntax is data (`QuotedCallMarkup`), read once
     /// per streamed text. Shared by copies of the emitter; a text that does
     /// not continue the previous one restarts its scan.
@@ -20337,6 +20428,12 @@ struct NativeToolCallStreamEmitter {
             startDelimiter = ReasoningOutput.Inkling.messageModel
             endDelimiter = ReasoningOutput.Inkling.endMessage
             argumentKey = "args"
+        case .muse?:
+            // After the reasoning split, the ATEM block is the tool channel's
+            // body; its block opener starts the call.
+            startDelimiter = ToolCallParser.museBlockOpen
+            endDelimiter = ToolCallParser.museBlockClose
+            argumentKey = "arguments"
         default:
             startDelimiter = ToolCallParser.toolCallOpen
             endDelimiter = "</tool_call>"
@@ -20482,6 +20579,30 @@ struct NativeToolCallStreamEmitter {
         guard let start else { return }
         sawToolDelimiter = true
         guard !completedValidToolCall else { return }
+        if grammar == .muse {
+            // Only a block that opens with an invoke is a call, and a value
+            // may hold a literal close (`MuseBlockReader`): each block is
+            // parsed once, when it closes.
+            var candidate = String(text[start...])
+            candidate.makeContiguousUTF8()
+            let step = museCursor.advance(candidate)
+            if step.restarted { museBlocks = MuseBlockReader(dropsCutBlocks: true) }
+            let known = museBlocks.blocks.count
+            museBlocks.feed(step.added)
+            let utf8 = candidate.utf8
+            completedValidToolCall = museBlocks.blocks.dropFirst(known).contains { block in
+                let lower = utf8.index(utf8.startIndex, offsetBy: block.range.lowerBound)
+                let upper = utf8.index(utf8.startIndex, offsetBy: block.range.upperBound)
+                return !ToolCallParser.parseToolCalls(
+                    rawOutput: String(candidate[lower..<upper]),
+                    grammar: grammar,
+                    modelID: "",
+                    allowedFunctionNames: allowedFunctionNames ?? [],
+                    schemas: schemas
+                ).toolCalls.isEmpty
+            }
+            return
+        }
         var candidate: String
         if grammar == .lfm2 {
             // The end marker can occur inside a quoted argument. Only the

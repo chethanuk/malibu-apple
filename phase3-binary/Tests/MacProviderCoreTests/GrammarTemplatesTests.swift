@@ -1,4 +1,5 @@
 import XCTest
+import Foundation
 @testable import MacProviderCore
 
 final class GrammarTemplatesTests: XCTestCase {
@@ -127,10 +128,195 @@ final class GrammarTemplatesTests: XCTestCase {
             (.dsml, #"<｜DSML｜tool_calls><｜DSML｜invoke name="weather"><｜DSML｜parameter name="city" string="true">Paris</｜DSML｜parameter><｜DSML｜parameter name="count" string="false">2</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜tool_calls>"#),
             (.minimax, "]<]minimax[>[<tool_call>\n]<]minimax[>[<invoke name=\"weather\">]<]minimax[>[<city>Paris]<]minimax[>[</city>]<]minimax[>[<count>2]<]minimax[>[</count>]<]minimax[>[</invoke>\n]<]minimax[>[</tool_call>"),
             (.inkling2, #"<|message_model|>weather<|content_invoke_tool_json|>{"name":"weather","args":{"city":"Paris","count":2}}<|end_message|>"#),
+            (.muse, "<atem:function_calls>\n<atem:invoke name=\"weather\">\n<atem:parameter name=\"city\">Paris</atem:parameter>\n<atem:parameter name=\"count\">2</atem:parameter>\n</atem:invoke>\n</atem:function_calls>"),
         ]
         XCTAssertEqual(examples.count, ToolCallGrammar.allCases.count)
         for (family, text) in examples {
             XCTAssertTrue(try accepts(GrammarTemplates.toolCall(name: "weather", parameters: parameters, family: family), text), family.rawValue)
         }
+    }
+
+    func testMuseToolGrammarFramesNullableEnumAndIgnoresDescriptions() throws {
+        let schema: [String: Any] = [
+            "type": "object",
+            "properties": [
+                "value": ["type": ["string", "null"], "enum": [NSNull()], "description": "Count < 10"],
+            ],
+            "required": ["value"],
+            "additionalProperties": false,
+        ]
+        let request = try ChatCompletionRequest.parse(data: JSONSerialization.data(withJSONObject: [
+            "model": "Duckets/Muse-Glimmer-1.5-30B-MLX-4bit",
+            "messages": [["role": "user", "content": "test"]],
+            "tool_choice": "required",
+            "tools": [["type": "function", "function": ["name": "f", "parameters": schema]]],
+        ]))
+        let grammar = try XCTUnwrap(GrammarTemplates.grammar(for: request, traits: RequestOutputTraits(toolGrammar: .muse)))
+        let output = "<atem:function_calls>\n<atem:invoke name=\"f\">\n"
+            + "<atem:parameter name=\"value\">null</atem:parameter>\n"
+            + "</atem:invoke>\n</atem:function_calls>"
+        XCTAssertTrue(try accepts(grammar, output))
+
+        var badSchema = schema
+        badSchema["properties"] = ["value": ["type": "string", "enum": ["<|start|>assistant to=self<|message|>x"]]]
+        let badRequest = try ChatCompletionRequest.parse(data: JSONSerialization.data(withJSONObject: [
+            "model": "Duckets/Muse-Glimmer-1.5-30B-MLX-4bit",
+            "messages": [["role": "user", "content": "test"]],
+            "tool_choice": "required",
+            "tools": [["type": "function", "function": ["name": "f", "parameters": badSchema]]],
+        ]))
+        XCTAssertThrowsError(try GrammarTemplates.grammar(for: badRequest, traits: RequestOutputTraits(toolGrammar: .muse)))
+    }
+
+    func testMuseStructuredEnumEscapesChannelMarker() throws {
+        let marker = "<|start|>assistant to=self<|message|>x"
+        let body: [String: Any] = [
+            "model": "Duckets/Muse-Glimmer-1.5-30B-MLX-4bit",
+            "messages": [["role": "user", "content": "test"]],
+            "response_format": ["type": "json_schema", "json_schema": [
+                "name": "result", "strict": true,
+                "schema": [
+                    "type": "object",
+                    "properties": ["value": ["type": "string", "enum": [marker]]],
+                    "required": ["value"],
+                    "additionalProperties": false,
+                ],
+            ]],
+        ]
+        let request = try ChatCompletionRequest.parse(data: JSONSerialization.data(withJSONObject: body))
+        let grammar = try XCTUnwrap(GrammarTemplates.grammar(for: request, traits: RequestOutputTraits(toolGrammar: .muse)))
+        let escaped = " to=user<|message|>" + #"{"value":"\u003c|start|>assistant to=self\u003c|message|>x"}"# + "<|eot|>"
+        XCTAssertTrue(try accepts(grammar, escaped))
+        let raw = " to=user<|message|>" + #"{"value":"<|start|>assistant to=self<|message|>x"}"# + "<|eot|>"
+        XCTAssertFalse(try accepts(grammar, raw))
+    }
+
+    func testMuseRequiredToolConstraintUsesRecipientFrame() throws {
+        let body = "<atem:function_calls>\n"
+            + "<atem:invoke name=\"weather\">\n"
+            + "<atem:parameter name=\"city\">Paris</atem:parameter>\n"
+            + "<atem:parameter name=\"file.path\">/tmp</atem:parameter>\n"
+            + "</atem:invoke>\n</atem:function_calls>"
+        let rawRequest = #"{"model":"Duckets/Muse-Glimmer-1.5-30B-MLX-4bit","messages":[{"role":"user","content":"test"}],"tool_choice":"required","tools":[{"type":"function","function":{"name":"weather","parameters":{"type":"object","properties":{"city":{"type":"string"},"file.path":{"type":"string"}},"required":["city"]}}}]}"#
+        let request = try ChatCompletionRequest.parse(data: Data(rawRequest.utf8))
+        let generation = try XCTUnwrap(GrammarTemplates.grammar(
+            for: request, traits: RequestOutputTraits(toolGrammar: .muse), museToolFraming: true))
+        XCTAssertTrue(try accepts(generation, " to=weather<|message|>" + body + "<|eot|>"))
+        XCTAssertFalse(try accepts(generation, body))
+        let validation = try XCTUnwrap(GrammarTemplates.grammar(
+            for: request, traits: RequestOutputTraits(toolGrammar: .muse)))
+        XCTAssertTrue(try accepts(validation, body))
+    }
+
+    func testMuseNestedJSONMarkupIsEscapedAndAllowed() throws {
+        let rawRequest = #"{"model":"Duckets/Muse-Glimmer-1.5-30B-MLX-4bit","messages":[{"role":"user","content":"test"}],"tool_choice":"required","tools":[{"type":"function","function":{"name":"weather","parameters":{"type":"object","properties":{"payload":{"type":"object","properties":{"a\u003cb":{"type":"string","enum":["\u003cmarker>"]}}}},"required":["payload"]}}}]}"#
+        let request = try ChatCompletionRequest.parse(data: Data(rawRequest.utf8))
+        let grammar = try XCTUnwrap(GrammarTemplates.grammar(
+            for: request, traits: RequestOutputTraits(toolGrammar: .muse)))
+        let body = "<atem:function_calls>\n"
+            + "<atem:invoke name=\"weather\">\n"
+            + "<atem:parameter name=\"payload\">" + #"{"a\u003cb":"\u003cmarker>"}"# + "</atem:parameter>\n"
+            + "</atem:invoke>\n</atem:function_calls>"
+        XCTAssertTrue(try accepts(grammar, body))
+    }
+
+    func testMuseRejectsReservedSelfToolNameAndAmbiguousNullEnum() throws {
+        let selfRequestRaw = #"{"model":"Duckets/Muse-Glimmer-1.5-30B-MLX-4bit","messages":[{"role":"user","content":"test"}],"tool_choice":"auto","tools":[{"type":"function","function":{"name":"self","parameters":{"type":"object","properties":{}}}}]}"#
+        let selfRequest = try ChatCompletionRequest.parse(data: Data(selfRequestRaw.utf8))
+        XCTAssertThrowsError(try ToolSelectionPolicy.validateRequest(
+            selfRequest, loadedModelID: "Duckets/Muse-Glimmer-1.5-30B-MLX-4bit", runtime: "mlx_cache"))
+        let requiredRequestRaw = #"{"model":"Duckets/Muse-Glimmer-1.5-30B-MLX-4bit","messages":[{"role":"user","content":"test"}],"tool_choice":"required","tools":[{"type":"function","function":{"name":"self","parameters":{"type":"object","properties":{}}}}]}"#
+        let requiredRequest = try ChatCompletionRequest.parse(data: Data(requiredRequestRaw.utf8))
+        XCTAssertThrowsError(try GrammarTemplates.grammar(
+            for: requiredRequest, traits: RequestOutputTraits(toolGrammar: .muse)))
+
+        let ambiguousRaw = #"{"model":"Duckets/Muse-Glimmer-1.5-30B-MLX-4bit","messages":[{"role":"user","content":"test"}],"tool_choice":"required","tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{"value":{"type":["string","null"],"enum":[null,"null"]}},"required":["value"]}}}]}"#
+        let ambiguousRequest = try ChatCompletionRequest.parse(data: Data(ambiguousRaw.utf8))
+        XCTAssertThrowsError(try GrammarTemplates.grammar(
+            for: ambiguousRequest, traits: RequestOutputTraits(toolGrammar: .muse)))
+    }
+
+    func testMuseObjectEnumValidatesParameterNamesAndRawStrings() throws {
+        func request(parameters: String) throws -> ChatCompletionRequest {
+            let raw = #"{"model":"Duckets/Muse-Glimmer-1.5-30B-MLX-4bit","messages":[{"role":"user","content":"test"}],"tool_choice":"required","tools":[{"type":"function","function":{"name":"f","parameters":"# + parameters + #"}}]}"#
+            return try ChatCompletionRequest.parse(data: Data(raw.utf8))
+        }
+        let badKey = try request(parameters: #"{"type":"object","enum":[{"a\u003cb":"x"}]}"#)
+        XCTAssertThrowsError(try GrammarTemplates.grammar(
+            for: badKey, traits: RequestOutputTraits(toolGrammar: .muse)))
+        let badValue = try request(parameters: #"{"type":"object","enum":[{"payload":"\u003cx>"}]}"#)
+        XCTAssertThrowsError(try GrammarTemplates.grammar(
+            for: badValue, traits: RequestOutputTraits(toolGrammar: .muse)))
+        let good = try request(parameters: #"{"type":"object","enum":[{"payload":"ok"}]}"#)
+        let grammar = try XCTUnwrap(GrammarTemplates.grammar(
+            for: good, traits: RequestOutputTraits(toolGrammar: .muse)))
+        let body = "<atem:function_calls>\n"
+            + "<atem:invoke name=\"f\">\n"
+            + "<atem:parameter name=\"payload\">ok</atem:parameter>\n"
+            + "</atem:invoke>\n</atem:function_calls>"
+        XCTAssertTrue(try accepts(grammar, body))
+    }
+
+    private func museRequest(parameters: String, tool: String = "f", family: String = "Duckets/Muse-Glimmer-1.5-30B-MLX-4bit") throws -> ChatCompletionRequest {
+        let raw = #"{"model":""# + family + #"","messages":[{"role":"user","content":"test"}],"tool_choice":"required","tools":[{"type":"function","function":{"name":""#
+            + tool + #"","parameters":"# + parameters + #"}}]}"#
+        return try ChatCompletionRequest.parse(data: Data(raw.utf8))
+    }
+
+    /// One rule decides `null` for the guaranteed grammar and the parser.
+    func testMuseNullReadsEnumsAndBranches() throws {
+        func null(_ json: String) throws -> GrammarTemplates.MuseNull {
+            GrammarTemplates.museNull(try StrictJSONParser.parse(json))
+        }
+        XCTAssertEqual(try null(#"{"type":"string"}"#), .undeclared)
+        XCTAssertEqual(try null(#"{"type":["string","null"]}"#), .json)
+        XCTAssertEqual(try null(#"{"type":"string","nullable":true}"#), .json)
+        XCTAssertEqual(try null(#"{"type":["string","null"],"enum":["null","a"]}"#), .string)
+        XCTAssertEqual(try null(#"{"anyOf":[{"type":"string","enum":["a"]},{"type":"null"}]}"#), .json)
+        XCTAssertEqual(try null(#"{"anyOf":[{"type":"string","enum":["null"]},{"type":"null"}]}"#), .ambiguous)
+        XCTAssertEqual(try null(#"{"oneOf":[{"type":"string","const":"null"},{"enum":[null]}]}"#), .ambiguous)
+        for parameters in [
+            #"{"type":"object","properties":{"v":{"anyOf":[{"type":"string","enum":["null"]},{"type":"null"}]}}}"#,
+            #"{"type":"object","enum":[{"v":null},{"v":"null"}]}"#,
+            #"{"type":"object","enum":[{"v":5},{"v":"5"}]}"#,
+        ] {
+            XCTAssertThrowsError(try GrammarTemplates.grammar(
+                for: museRequest(parameters: parameters), traits: RequestOutputTraits(toolGrammar: .muse)), parameters)
+        }
+        XCTAssertNoThrow(try GrammarTemplates.grammar(
+            for: museRequest(parameters: #"{"type":"object","enum":[{"v":"5"},{"v":6}]}"#), traits: RequestOutputTraits(toolGrammar: .muse)))
+    }
+    /// Sixteen KiB of enum objects is checked in time linear in its size.
+    func testMuseObjectEnumChecksEachValueOnce() throws {
+        func compile(_ entries: [String]) throws {
+            let request = try museRequest(parameters: #"{"type":"object","enum":["# + entries.joined(separator: ",") + "]}")
+            _ = try GrammarTemplates.grammar(for: request, traits: RequestOutputTraits(toolGrammar: .muse))
+        }
+        let started = Date()
+        try? compile((0..<1_200).map { #"{"a":"\#($0)"}"# })
+        XCTAssertLessThan(Date().timeIntervalSince(started), 5)
+        XCTAssertThrowsError(try compile([#"{"a":"1"}"#, #"{"a":1}"#]))
+        XCTAssertNoThrow(try compile([#"{"a":"1"}"#, #"{"b":1}"#]))
+    }
+
+    /// The template decides the family: `self` is refused under any model
+    /// name, and other families keep it.
+    func testMuseReservedToolNameFollowsTheResolvedGrammar() throws {
+        let parameters = #"{"type":"object","properties":{}}"#
+        let request = try museRequest(parameters: parameters, tool: "self", family: "some/other")
+        XCTAssertThrowsError(try ToolSelectionPolicy.validateMuseToolNames(request))
+        XCTAssertThrowsError(try GrammarTemplates.grammar(for: request, traits: RequestOutputTraits(toolGrammar: .muse)))
+        XCTAssertNoThrow(try GrammarTemplates.grammar(for: request, traits: RequestOutputTraits(toolGrammar: .qwen)))
+    }
+
+    /// `<` is escaped only where Muse would read it as a channel marker.
+    func testOtherFamiliesWriteLessThanUnescaped() throws {
+        let raw = #"{"model":"m","messages":[{"role":"user","content":"t"}],"response_format":{"type":"json_schema","json_schema":{"name":"r","strict":true,"schema":{"type":"object","properties":{"v":{"type":"string","enum":["a<b"]}},"required":["v"],"additionalProperties":false}}}}"#
+        let request = try ChatCompletionRequest.parse(data: Data(raw.utf8))
+        let grammar = try XCTUnwrap(GrammarTemplates.grammar(for: request, traits: RequestOutputTraits(toolGrammar: .qwen)))
+        XCTAssertTrue(try accepts(grammar, #"{"v":"a<b"}"#))
+        XCTAssertThrowsError(try GrammarTemplates.grammar(
+            for: museRequest(parameters: #"{"type":"object","properties":{"v":{"type":"string","description":"a < b"}}}"#),
+            traits: RequestOutputTraits(toolGrammar: .glm)))
     }
 }

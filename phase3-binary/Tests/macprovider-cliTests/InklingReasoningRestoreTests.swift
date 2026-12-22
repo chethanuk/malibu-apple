@@ -4,12 +4,12 @@ import MLXLMCommon
 @testable import MacProviderCLILib
 import XCTest
 
-/// SPEC-018-R011 (#2467): Inkling 2's template replays every earlier
-/// assistant turn's reasoning. When a client drops it, the provider puts back
-/// the reasoning it generated for that turn, so the prompt is the one the
-/// model wrote and the conversation cache prefix still matches. Restored
-/// reasoning is not billed, never pushes a prompt past the context limit, and
-/// only Inkling 2 restores.
+/// SPEC-018-R011 (#2467): Inkling 2 and Muse-Glimmer templates replay every
+/// earlier assistant turn's reasoning. When a client drops it, the provider
+/// puts back the reasoning it generated for that turn, so the prompt is the
+/// one the model wrote and the conversation cache prefix still matches.
+/// Restored reasoning is not billed, never pushes a prompt past the context
+/// limit, and only families that replay reasoning restore.
 final class InklingReasoningRestoreTests: XCTestCase {
     private typealias Inkling = ReasoningOutput.Inkling
     private let model = "thinkingmachines/inkling-2-mini"
@@ -188,9 +188,10 @@ final class InklingReasoningRestoreTests: XCTestCase {
         }
     }
 
-    func testOnlyInklingRestores() {
+    func testOnlyInklingAndMuseRestore() {
         XCTAssertTrue(ModelRuntime.restoresHistoryReasoning(grammar: .inkling2))
-        for grammar: ToolCallGrammar? in [.glm, .lfm2, .dsml, .qwen, .llama3, .minimax, nil] {
+        XCTAssertTrue(ModelRuntime.restoresHistoryReasoning(grammar: .muse))
+        for grammar: ToolCallGrammar? in [.glm, .lfm2, .dsml, .qwen, .llama3, .minimax, .gemma4, nil] {
             XCTAssertFalse(ModelRuntime.restoresHistoryReasoning(grammar: grammar), "\(String(describing: grammar))")
         }
     }

@@ -2678,6 +2678,7 @@ extension AutotuneModelUpgradeTests {
         let llamaLoads = await ModelRuntime.probeLoadsModelType("llama")
         let qwen3Loads = await ModelRuntime.probeLoadsModelType("qwen3")
         let prismLoads = await ModelRuntime.probeLoadsModelType("prism_hadamard_qwen35")
+        let museLoads = await ModelRuntime.probeLoadsModelType("muse_glimmer")
         let qwen2VLLoads = await ModelRuntime.probeLoadsModelType("qwen2_vl")
         let unknownLoads = await ModelRuntime.probeLoadsModelType("no_such_model_type")
         // #2494: the probe child gets the row's catalog binding, so the
@@ -2692,6 +2693,7 @@ extension AutotuneModelUpgradeTests {
         XCTAssertTrue(llamaLoads)
         XCTAssertTrue(qwen3Loads)
         XCTAssertTrue(prismLoads)
+        XCTAssertTrue(museLoads)
         XCTAssertFalse(qwen2VLLoads)
         XCTAssertFalse(unknownLoads)
         XCTAssertTrue(visionRowLoads)

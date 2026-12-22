@@ -103,11 +103,34 @@ public enum ToolSelectionPolicy {
         return modelID.flatMap(ToolCallGrammar.family(modelID:)) != nil ? ["auto", "none", "required", "named"] : ["auto", "none"]
     }
 
+    /// Muse writes a call on the channel of its tool's name, and the `self`
+    /// channel is its reasoning, so no tool may have that name. Checked at
+    /// admission by model ID and again once the template's grammar is known.
+    public static func validateMuseToolNames(_ request: ChatCompletionRequest) throws {
+        guard try selection(request.promptSource.toolChoice) != .none,
+              case .array(let tools)? = request.promptSource.tools else { return }
+        for tool in tools {
+            guard case .object(let object) = tool,
+                  case .object(let function)? = object["function"],
+                  case .string(let name)? = function["name"],
+                  name.trimmingCharacters(in: .whitespacesAndNewlines) == "self" else { continue }
+            throw APIError(
+                status: 400,
+                message: "Muse tool name self is reserved for reasoning",
+                code: "unsupported_tool_schema",
+                param: "tools"
+            )
+        }
+    }
+
     public static func validateRequest(_ request: ChatCompletionRequest, loadedModelID: String?, runtime: String) throws {
         let mode = try selection(request.promptSource.toolChoice)
         if loadedModelID.flatMap(ToolCallGrammar.family(modelID:)) == .lfm2,
            case .array(let tools)? = request.promptSource.tools, !tools.isEmpty, mode != .none {
             try validateLFMNames(schemas(request))
+        }
+        if ToolCallGrammar.family(modelID: loadedModelID ?? request.model) == .muse {
+            try validateMuseToolNames(request)
         }
         guard mode.holdsOutput else { return }
         guard runtime == "mlx_cache", !mode.requiresCall || loadedModelID.flatMap(ToolCallGrammar.family(modelID:)) != nil else {

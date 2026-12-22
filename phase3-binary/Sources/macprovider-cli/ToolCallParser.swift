@@ -165,6 +165,8 @@ enum ToolCallParser {
             return parseMiniMaxCalls(rawOutput, modelID: modelID, allowedFunctionNames: allowedFunctionNames, schemas: schemas) ?? none
         case .inkling2?:
             return parseInklingCalls(rawOutput, modelID: modelID, allowedFunctionNames: allowedFunctionNames) ?? none
+        case .muse?:
+            return parseMuseCalls(rawOutput, modelID: modelID, allowedFunctionNames: allowedFunctionNames, schemas: schemas) ?? none
         case .gemma4?, .llama3?, .dsml?, .lfm2?:
             do {
                 let calls: [ToolCall]
@@ -207,6 +209,7 @@ enum ToolCallParser {
         case .lfm2?: return [LFMToolCallParser.startMarker]
         case .minimax?: return [miniMaxCallsStart]
         case .inkling2?: return [ReasoningOutput.Inkling.messageModel]
+        case .muse?: return [museBlockOpen]
         case .harmony?, nil: return []
         }
     }
@@ -364,6 +367,229 @@ enum ToolCallParser {
             cleanedContent: isBlank(prose) ? nil : prose, toolCalls: [], leadingContent: nil, droppedMalformedCalls: true,
             droppedCalls: inOrderFound(dropped)
         )
+    }
+
+    // MARK: Muse-Glimmer ATEM
+
+    static let museBlockOpen = "<atem:function_calls>"
+    static let museBlockClose = "</atem:function_calls>"
+    static let museInvokeOpen = "<atem:invoke name=\""
+    static let museParamOpen = "<atem:parameter name=\""
+    static let museParamClose = "</atem:parameter>"
+    static let museInvokeClose = "</atem:invoke>"
+
+    /// Muse-Glimmer ATEM calls (`MuseBlockReader`, `MuseATEMScan`). Invokes
+    /// parse one at a time: a malformed, undeclared or invalid one is dropped
+    /// and the rest stand. A block that never closes was cut, so none of its
+    /// invokes runs. Nil when the output holds no block.
+    static func parseMuseCalls(
+        _ rawOutput: String,
+        modelID: String,
+        allowedFunctionNames: Set<String>?,
+        schemas: [String: JSONValue]?
+    ) -> ParsedToolCalls? {
+        let bytes = Array(rawOutput.utf8)
+        var reader = MuseBlockReader(dropsCutBlocks: true)
+        reader.feed(bytes)
+        guard let firstBlock = reader.blocks.first?.range.lowerBound ?? reader.openBlockStart else { return nil }
+        func text(_ range: Range<Int>) -> String { String(decoding: bytes[range], as: UTF8.self) }
+        // Not trimmed: the stream has sent the prose as written.
+        let written = reader.finishedProse
+        let prose = isBlank(ControlTextShield.strip(written)) ? nil : written
+        var calls: [ToolCall] = []
+        var callPositions: [Int] = []
+        var dropped: [(position: Int, call: DroppedToolCall)] = []
+        var totalArgumentBytes = 0
+        for (position, invoke) in reader.blocks.flatMap(\.invokes).enumerated() {
+            let name = invoke.name.map(text) ?? ""
+            func drop(_ reason: DroppedToolCall.Reason) {
+                dropped.append((position, DroppedToolCall(name: validName(name), reason: reason)))
+            }
+            guard invoke.isComplete, isValidToolFunctionName(name) else {
+                drop(.malformedCall)
+                continue
+            }
+            if let allowedFunctionNames, !allowedFunctionNames.contains(name) {
+                drop(.undeclaredFunction)
+                continue
+            }
+            guard let arguments = museArguments(
+                invoke.parameters.map { (text($0.key), text($0.value)) }, schema: schemas?[name]),
+                ToolSelectionPolicy.supportsNumericDomain(arguments),
+                let json = try? arguments.deterministicJSONString()
+            else {
+                drop(.invalidArguments)
+                continue
+            }
+            totalArgumentBytes += json.utf8.count
+            guard json.utf8.count <= SPEC018_ARGUMENTS_PER_CALL_BYTE_CAP,
+                  totalArgumentBytes <= SPEC018_ARGUMENTS_PER_RESPONSE_BYTE_CAP else {
+                // A byte-cap overflow fails the whole output closed.
+                for (position, call) in zip(callPositions, calls) {
+                    dropped.append((position, DroppedToolCall(name: call.functionName, reason: .byteCapExceeded)))
+                }
+                drop(.byteCapExceeded)
+                return ParsedToolCalls(
+                    cleanedContent: prose, toolCalls: [], leadingContent: nil,
+                    droppedMalformedCalls: true, droppedCalls: inOrderFound(dropped))
+            }
+            guard (try? validateNoDuplicateJSONKeys(json)) != nil else {
+                drop(.invalidArguments)
+                continue
+            }
+            calls.append(ToolCall(id: newCallID(), functionName: name, arguments: json))
+            callPositions.append(position)
+        }
+        guard calls.isEmpty else {
+            let leading = text(0..<firstBlock)
+            return ParsedToolCalls(cleanedContent: nil, toolCalls: calls, leadingContent: isBlank(ControlTextShield.strip(leading)) ? nil : leading)
+        }
+        if reader.endsInsideBlock {
+            let name = reader.openInvokeName.flatMap { validName(text($0)) }
+            dropped.append((.max, DroppedToolCall(name: name, reason: .truncatedCall)))
+        }
+        return ParsedToolCalls(
+            cleanedContent: prose, toolCalls: [], leadingContent: nil,
+            droppedMalformedCalls: true, droppedCalls: inOrderFound(dropped))
+    }
+
+    /// The typed arguments of one invoke, or nil when a name is invalid or
+    /// repeated or a value fails its declared type.
+    private static func museArguments(_ parameters: [(key: String, value: String)], schema: JSONValue?) -> JSONValue? {
+        var object: [String: JSONValue] = [:]
+        if case .object(let declared)? = schema { object = declared }
+        var properties: [String: JSONValue] = [:]
+        if case .object(let declared)? = object["properties"] { properties = declared }
+        // The tool may enumerate whole argument objects.
+        var candidates: [JSONValue] = []
+        if case .array(let values)? = object["enum"] { candidates = values }
+        var arguments: [String: JSONValue] = [:]
+        for (key, raw) in parameters {
+            guard GrammarTemplates.isValidMusePropertyName(key), arguments[key] == nil else { return nil }
+            let value: JSONValue?
+            switch GrammarTemplates.museEnumValue(raw, among: GrammarTemplates.museEnumValues(key, in: candidates)) {
+            case .value(let listed): value = listed
+            case .ambiguous: value = nil
+            case .unlisted: value = museValue(raw, property: properties[key])
+            }
+            guard let value else { return nil }
+            arguments[key] = value
+        }
+        return .object(arguments)
+    }
+
+    /// Text without its complete ATEM blocks, for a request that declares no
+    /// tools: a prose mention of the opener, a quoted block or a block that
+    /// never closed stays as written (quoted openers marked,
+    /// `QuotedCallMarkup`).
+    static func museProseStrippingCompleteBlocks(_ text: String) -> String {
+        var reader = MuseBlockReader(dropsCutBlocks: false)
+        reader.feed(QuotedCallMarkup.marking(text, grammar: .muse).utf8)
+        return reader.finishedProse
+    }
+
+    /// What `museProseStrippingCompleteBlocks` is sure to keep of a text that
+    /// may still grow. Incremental twin: `MuseStreamingProsePrefix`.
+    static func museStreamingVisiblePrefix(_ text: String) -> String {
+        var reader = MuseBlockReader(dropsCutBlocks: false)
+        reader.feed(QuotedCallMarkup.marking(text, grammar: .muse).utf8)
+        return reader.prose
+    }
+
+    struct MuseStreamingProsePrefix {
+        private var cursor = MuseFeedCursor()
+        private var reader = MuseBlockReader(dropsCutBlocks: false)
+        private let quoted = QuotedCallMarkup.Incremental(grammar: .muse)
+
+        mutating func visiblePrefix(of text: String) -> String {
+            var text = quoted.marking(text)
+            text.makeContiguousUTF8()
+            let step = cursor.advance(text)
+            if step.restarted { reader = MuseBlockReader(dropsCutBlocks: false) }
+            reader.feed(step.added)
+            return reader.prose
+        }
+    }
+
+    private static func museDeclaredType(_ property: JSONValue?) -> String? {
+        guard case .object(let object)? = property else { return nil }
+        func names(_ value: JSONValue?) -> Set<String>? {
+            switch value {
+            case .string(let name)?: return [name]
+            case .array(let values)?:
+                var result: Set<String> = []
+                for value in values {
+                    guard case .string(let name) = value else { return nil }
+                    result.insert(name)
+                }
+                return result
+            default: return nil
+            }
+        }
+        var types: Set<String> = []
+        if let raw = object["type"] {
+            guard let parsed = names(raw) else { return nil }
+            types = parsed
+            if object["nullable"] == .bool(true) { types.insert("null") }
+        } else {
+            for key in ["anyOf", "oneOf"] {
+                guard case .array(let branches)? = object[key] else { continue }
+                for branch in branches {
+                    guard case .object(let branchObject) = branch,
+                          let parsed = names(branchObject["type"]) else { return nil }
+                    types.formUnion(parsed)
+                }
+            }
+        }
+        types.remove("null")
+        return types.count == 1 ? types.first : nil
+    }
+
+    /// Rapid-MLX `_convert_param_value`: declared strings stay raw, scalars are
+    /// parsed only for their declared type, containers parse only when the
+    /// declared type matches (a mismatch fails the call closed), undeclared
+    /// values self-identify as JSON containers, and scalar parse failures
+    /// fall back to raw text rather than dropping the call.
+    private static func museValue(_ raw: String, property: JSONValue?) -> JSONValue? {
+        let declared = museDeclaredType(property)
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if (declared == "string" ? raw : trimmed) == "null" {
+            switch GrammarTemplates.museNull(property) {
+            case .ambiguous: return nil
+            case .json: return .null
+            case .string: return .string(raw)
+            case .undeclared: break
+            }
+        }
+        if declared == "string" { return .string(raw) }
+        switch declared {
+        case "boolean":
+            if trimmed == "true" { return .bool(true) }
+            if trimmed == "false" { return .bool(false) }
+            return .string(raw)
+        case "integer":
+            return Int(trimmed).map(JSONValue.int) ?? .string(raw)
+        case "number":
+            // `Double` also reads hexadecimal.
+            guard trimmed.utf8.allSatisfy({ (48...57).contains($0) || "+-.eE".utf8.contains($0) }),
+                  let value = Double(trimmed), value.isFinite else { return .string(raw) }
+            return .double(value)
+        case "object":
+            guard let parsed = try? StrictJSONParser.parse(raw, maxDepth: SPEC018_ARGUMENTS_MAX_JSON_DEPTH),
+                  case .object = parsed else { return nil }
+            return parsed
+        case "array":
+            guard let parsed = try? StrictJSONParser.parse(raw, maxDepth: SPEC018_ARGUMENTS_MAX_JSON_DEPTH),
+                  case .array = parsed else { return nil }
+            return parsed
+        default:
+            if declared == nil || trimmed.hasPrefix("{") || trimmed.hasPrefix("[") {
+                if let parsed = try? StrictJSONParser.parse(trimmed, maxDepth: SPEC018_ARGUMENTS_MAX_JSON_DEPTH) {
+                    return parsed
+                }
+            }
+            return .string(raw)
+        }
     }
 
     /// The streaming decode re-parses the growing output on every step with
